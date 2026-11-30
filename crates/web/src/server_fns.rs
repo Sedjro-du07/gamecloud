@@ -1272,6 +1272,11 @@ pub async fn set_github_account(login: String) -> Result<String, ServerFnError> 
             .unwrap_or_default()
             .trim_start_matches('@')
             .to_string();
+        let previous = crate::db::queries::users::find_by_id(state.pool(), user_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|u| u.github_username);
         let update = crate::db::queries::users::ProfileUpdate {
             github_username: Some(login.clone()),
             ..Default::default()
@@ -1290,6 +1295,9 @@ pub async fn set_github_account(login: String) -> Result<String, ServerFnError> 
                 })
             })?;
         crate::services::github::sync_member(&state, user_id, true);
+        if previous.as_deref() != Some(login.as_str()) {
+            crate::services::github::announce_link(&state, user_id, &login).await;
+        }
         return Ok(format!(
             "Compte GitHub {login} lié. Une invitation à rejoindre l'organisation de l'association t'est envoyée : accepte-la depuis l'e-mail de GitHub ou sur github.com."
         ));
@@ -1299,6 +1307,78 @@ pub async fn set_github_account(login: String) -> Result<String, ServerFnError> 
     {
         let _ = login;
         Ok(String::new())
+    }
+}
+
+/// Every member and where they stand with GitHub: no account linked,
+/// invitation pending, or in the organisation. Bureau only.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller lacks the Bureau panel.
+#[server(GetGithubRoster, "/_fn")]
+pub async fn get_github_roster() -> Result<Vec<crate::api::GithubRosterEntry>, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        use gamecloud_shared::roles::Action;
+
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let user_id = ctx::current_user_id(&state)
+            .await
+            .ok_or_else(|| ServerFnError::new("not signed in"))?;
+        let authority = crate::db::queries::users::load_authority(state.pool(), user_id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        if !authority.can(Action::AccessAdminPanel) {
+            return Err(ServerFnError::new("réservé au Bureau"));
+        }
+
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT member_display_name(current_title, discord_global_name, discord_username, discord_id), \
+                    COALESCE(discord_username, ''), github_username \
+               FROM users WHERE NOT candidate ORDER BY lower(COALESCE(discord_username, ''))",
+        )
+        .fetch_all(state.pool())
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+        let people = match state.github() {
+            Some(github) => github.org_people().await.map_err(|e| tracing::warn!(error = %e, "github: organisation not listed")).ok(),
+            None => None,
+        };
+        let mut out: Vec<crate::api::GithubRosterEntry> = rows
+            .into_iter()
+            .map(|(name, username, github)| {
+                let status = match (&github, &people) {
+                    (None, _) => "missing",
+                    (Some(_), None) => "unknown",
+                    (Some(l), Some((members, invited))) => {
+                        let l = l.to_lowercase();
+                        if members.contains(&l) {
+                            "member"
+                        } else if invited.contains(&l) {
+                            "invited"
+                        } else {
+                            "unknown"
+                        }
+                    }
+                };
+                crate::api::GithubRosterEntry { name, username, github, status: status.to_string() }
+            })
+            .collect();
+        // Those to chase first.
+        let order = |s: &str| match s {
+            "missing" => 0,
+            "invited" => 1,
+            "unknown" => 2,
+            _ => 3,
+        };
+        out.sort_by_key(|e| order(&e.status));
+        return Ok(out);
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        Ok(Vec::new())
     }
 }
 

@@ -1244,3 +1244,17 @@ pub struct ProjectCreationRights {
     /// The caller has linked a GitHub account.
     pub has_github: bool,
 }
+
+/// Where a member stands with GitHub, for the Bureau's list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubRosterEntry {
+    /// Name shown on the platform.
+    pub name: String,
+    /// Discord username.
+    pub username: String,
+    /// Linked GitHub login, if any.
+    pub github: Option<String>,
+    /// `missing`, `invited`, `member`, or `unknown` when GitHub could not
+    /// be asked.
+    pub status: String,
+}

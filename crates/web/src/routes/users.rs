@@ -115,9 +115,13 @@ async fn update_me(
     user: CurrentUser,
     Json(update): Json<users::ProfileUpdate>,
 ) -> WebResult<Json<ProfileResponse>> {
+    let previous = user.record.github_username.clone();
     users::update_profile(state.pool(), user.id, &update).await?;
-    if update.github_username.is_some() {
+    if let Some(login) = update.github_username.as_deref() {
         crate::services::github::sync_member(&state, user.id, true);
+        if previous.as_deref() != Some(login) {
+            crate::services::github::announce_link(&state, user.id, login).await;
+        }
     }
     Ok(Json(build_profile(&state, user.id).await?))
 }

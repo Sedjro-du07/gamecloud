@@ -164,6 +164,30 @@ impl Announcement {
 }
 
 impl Announcement {
+    /// A member linked their GitHub account: they are pinged with the
+    /// link to accept the invitation into the organisation, which GitHub
+    /// also emails but which many never see.
+    #[must_use]
+    pub fn github_linked(user_id: Uuid, display: &str, login: &str, org: &str) -> Self {
+        Self {
+            kind: "GithubLinked",
+            title: "🐙 Compte GitHub lié".to_string(),
+            description: format!(
+                "**{display}** a lié son compte GitHub **{login}**.\n\n\
+                 ➡️ Accepte l'invitation dans l'organisation de l'association : \
+                 https://github.com/orgs/{org}/invitation\n\
+                 Tant qu'elle n'est pas acceptée, tu n'as accès à aucun dépôt de projet."
+            ),
+            color: 0x24_292f,
+            user_id: Some(user_id),
+            track: None,
+            mention: Mention::Member,
+            dm: false,
+        }
+    }
+}
+
+impl Announcement {
     /// A project needs one track's verdict.
     ///
     /// Emitted once per concerned track, so each discipline is asked in

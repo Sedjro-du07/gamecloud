@@ -298,6 +298,43 @@ impl GitHub {
         }
     }
 
+    /// Logins of the organisation's members, and of those invited who
+    /// have not accepted yet. One page of 100 each: the association is a
+    /// few dozen people.
+    ///
+    /// # Errors
+    /// `Upstream` when GitHub refuses or is unreachable.
+    pub async fn org_people(&self) -> WebResult<(Vec<String>, Vec<String>)> {
+        #[derive(Deserialize)]
+        struct Person {
+            login: Option<String>,
+        }
+        let mut lists = Vec::new();
+        for path in ["members", "invitations"] {
+            let response = self
+                .request(reqwest::Method::GET, &format!("/orgs/{}/{path}?per_page=100", self.org))
+                .send()
+                .await
+                .map_err(|e| WebError::Upstream(format!("github org {path}: {e}")))?;
+            if !response.status().is_success() {
+                return Err(WebError::Upstream(format!("github org {path}: {}", response.status())));
+            }
+            let people: Vec<Person> = response
+                .json()
+                .await
+                .map_err(|e| WebError::Upstream(format!("github org {path}: {e}")))?;
+            lists.push(
+                people
+                    .into_iter()
+                    .filter_map(|p| p.login.map(|l| l.to_lowercase()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let invited = lists.pop().unwrap_or_default();
+        let members = lists.pop().unwrap_or_default();
+        Ok((members, invited))
+    }
+
     /// Install the push webhook so the repository starts paying XP.
     ///
     /// # Errors
@@ -898,6 +935,34 @@ fn add_collaborators(github: &GitHub, repo: &str, logins: &[String]) {
                 tracing::warn!(error = %e, repo, login, "github: collaborator not added");
             }
         });
+    }
+}
+
+/// Ping the member in the GitHub channel with the link to accept the
+/// invitation. Logged, never fatal: the link itself is already saved.
+pub async fn announce_link(state: &crate::state::AppState, user_id: uuid::Uuid, login: &str) {
+    let Some(org) = state.config().github_org.clone() else { return };
+    let result: crate::error::WebResult<()> = async {
+        let display: String = sqlx::query_scalar(
+            "SELECT member_display_name(current_title, discord_global_name, discord_username, discord_id) \
+               FROM users WHERE id = $1 AND NOT candidate",
+        )
+        .bind(user_id)
+        .fetch_one(state.pool())
+        .await?;
+        let mut tx = state.pool().begin().await?;
+        crate::services::notifications::enqueue(
+            &mut tx,
+            state.channels(),
+            &crate::services::notifications::Announcement::github_linked(user_id, &display, login, &org),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "github: link not announced");
     }
 }
 

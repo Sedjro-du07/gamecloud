@@ -15,7 +15,8 @@ use crate::{
     },
     api::DirectoryEntry,
     server_fns::{
-        appoint_bureau, appoint_track_role, get_audit, get_directory, get_me, grant_xp, open_quest,
+        appoint_bureau, appoint_track_role, get_audit, get_directory, get_github_roster, get_me, grant_xp,
+        open_quest,
     },
 };
 
@@ -398,6 +399,54 @@ fn AuditPanel() -> impl IntoView {
     }
 }
 
+/// Who has linked GitHub, who has an invitation waiting, who is in the
+/// organisation — so the Bureau knows whom to chase.
+#[component]
+fn GithubPanel() -> impl IntoView {
+    let roster = Resource::new(|| (), |()| async { get_github_roster().await });
+    view! {
+        <Section title="Comptes GitHub"
+            lead="Un membre lie son compte sur son profil ; il reçoit alors une invitation dans l'organisation, qu'il doit accepter pour accéder aux dépôts de ses projets.">
+            <Suspense fallback=|| view! { <RowsSkeleton rows=4 /> }>
+                {move || roster.get().map(|result| match result {
+                    Err(e) => view! {
+                        <ErrorState message=format!("Liste indisponible : {e}") on_retry=Callback::new(move |()| roster.refetch()) />
+                    }
+                    .into_any(),
+                    Ok(list) => {
+                        let count = |s: &str| list.iter().filter(|e| e.status == s).count();
+                        let summary = format!(
+                            "{} dans l'organisation · {} invitation(s) en attente · {} sans compte lié",
+                            count("member"), count("invited"), count("missing")
+                        );
+                        view! {
+                            <p class="ui-meta">{summary}</p>
+                            <DenseList label="Comptes GitHub">
+                                {list.into_iter().map(|e| {
+                                    let status = match e.status.as_str() {
+                                        "member" => "Dans l'organisation",
+                                        "invited" => "Invitation pas encore acceptée",
+                                        "missing" => "Pas de compte GitHub lié",
+                                        _ => "Compte lié, statut inconnu",
+                                    };
+                                    let who = if e.name == e.username || e.username.is_empty() {
+                                        e.name.clone()
+                                    } else {
+                                        format!("{} ({})", e.name, e.username)
+                                    };
+                                    let meta = e.github.map_or_else(|| status.to_string(), |g| format!("{g} · {status}"));
+                                    view! { <ListRow title=who meta /> }
+                                }).collect_view()}
+                            </DenseList>
+                        }
+                        .into_any()
+                    }
+                })}
+            </Suspense>
+        </Section>
+    }
+}
+
 /// Bureau panel page.
 #[component]
 pub fn AdminPage() -> impl IntoView {
@@ -421,6 +470,7 @@ pub fn AdminPage() -> impl IntoView {
                 segment_with_icon("offices", "Offices et nominations", IconName::Crown),
                 segment_with_icon("xp", "XP et quêtes", IconName::Lightning),
                 segment_with_icon("implication", "Implication", IconName::Medal),
+                segment_with_icon("github", "GitHub", IconName::Key),
                 segment_with_icon("journal", "Journal", IconName::Scroll),
             ] value=tab on_change=Callback::new(move |t| set_tab.set(t)) />
             <TabPanel active=Signal::derive(move || tab.get() == "offices")>
@@ -440,6 +490,9 @@ pub fn AdminPage() -> impl IntoView {
             </TabPanel>
             <TabPanel active=Signal::derive(move || tab.get() == "implication")>
                 <crate::pages::involvement::InvolvementBoardPanel />
+            </TabPanel>
+            <TabPanel active=Signal::derive(move || tab.get() == "github")>
+                <GithubPanel />
             </TabPanel>
             <TabPanel active=Signal::derive(move || tab.get() == "journal")>
                 <AuditPanel />

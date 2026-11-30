@@ -178,6 +178,7 @@ impl Config {
                 presences: channel("DISCORD_PRESENCES_CHANNEL_ID")?,
                 shares: channel("DISCORD_SHARES_CHANNEL_ID")?,
                 resources: channel("DISCORD_RESOURCES_CHANNEL_ID")?,
+                github: channel("DISCORD_GITHUB_CHANNEL_ID")?,
                 tracks: track_channels(),
             },
 
@@ -235,6 +236,9 @@ pub struct DiscordChannels {
     pub shares: Option<u64>,
     /// Validated resources and useful links. No fallback either.
     pub resources: Option<u64>,
+    /// GitHub accounts linked, with the link to accept the invitation
+    /// into the organisation. No fallback: it is a channel of its own.
+    pub github: Option<u64>,
     /// One channel per track, in [`Track::ALL`] order. A review request
     /// lands in the channel of the discipline being asked, which is the
     /// difference between a queue nobody reads and a question addressed
@@ -283,6 +287,7 @@ impl DiscordChannels {
             "AttendanceRecorded" => self.presences,
             "SharePosted" => self.shares,
             "ResourcePublished" => self.resources,
+            "GithubLinked" => self.github,
             // An event concerning one track belongs in that track's
             // channel, where the people it concerns already are.
             "EventScheduled" | "EventCancelled" => track
@@ -456,6 +461,9 @@ mod tests {
         };
         assert_eq!(unset.for_kind("SharePosted"), None);
         assert_eq!(unset.for_kind("ResourcePublished"), None);
+        assert_eq!(unset.for_kind("GithubLinked"), None);
+        let github = DiscordChannels { announce: Some(1), github: Some(4), ..DiscordChannels::default() };
+        assert_eq!(github.for_kind("GithubLinked"), Some(4));
     }
 
     #[test]
