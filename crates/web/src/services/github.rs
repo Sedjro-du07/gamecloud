@@ -243,6 +243,61 @@ impl GitHub {
         }
     }
 
+    /// Invite a member to the organisation, or change their role in it.
+    ///
+    /// GitHub sends the invitation itself, by email and on github.com;
+    /// the member accepts it there. `admin` is for the Bureau only:
+    /// everybody else is a plain member, who sees only the repositories
+    /// they were given.
+    ///
+    /// # Errors
+    /// `Upstream` when GitHub refuses (unknown login, missing token
+    /// scope) or is unreachable.
+    pub async fn set_org_membership(&self, login: &str, admin: bool) -> WebResult<()> {
+        let response = self
+            .request(
+                reqwest::Method::PUT,
+                &format!("/orgs/{}/memberships/{login}", self.org),
+            )
+            .json(&serde_json::json!({ "role": if admin { "admin" } else { "member" } }))
+            .send()
+            .await
+            .map_err(|e| WebError::Upstream(format!("github org membership: {e}")))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let status = response.status();
+            let detail = response.text().await.unwrap_or_default();
+            Err(WebError::Upstream(format!(
+                "github org membership: {status} {}",
+                detail.chars().take(200).collect::<String>()
+            )))
+        }
+    }
+
+    /// Make sure a plain member of the organisation gets nothing by
+    /// default: no access to the repositories they were not given, and
+    /// no repository of their own making. Full rights are the Bureau's.
+    ///
+    /// # Errors
+    /// `Upstream` when GitHub refuses or is unreachable.
+    pub async fn lock_org_defaults(&self) -> WebResult<()> {
+        let response = self
+            .request(reqwest::Method::PATCH, &format!("/orgs/{}", self.org))
+            .json(&serde_json::json!({
+                "default_repository_permission": "none",
+                "members_can_create_repositories": false,
+            }))
+            .send()
+            .await
+            .map_err(|e| WebError::Upstream(format!("github org settings: {e}")))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(WebError::Upstream(format!("github org settings: {}", response.status())))
+        }
+    }
+
     /// Install the push webhook so the repository starts paying XP.
     ///
     /// # Errors
@@ -720,19 +775,14 @@ pub async fn provision_project_repo(
         tracing::info!(error = %e, repo = %repo.name, "github: main not protected yet (private repository)");
     }
 
-    // Push access for the author, when they have linked a GitHub login.
-    // Without one there is nobody to add — and linking it is also what
-    // makes their commits pay XP, so the profile page nags for it.
-    if let Some(login) = new.author_login {
-        if let Err(e) = github.add_collaborator(&repo.name, login).await {
-            tracing::warn!(error = %e, login, "github: collaborator not added");
-        }
-    } else {
-        tracing::info!(
-            project = %new.project_id,
-            "github: author has no linked GitHub login; repository left without a collaborator"
-        );
+    // Push access for everybody the project concerns (the author among
+    // them): the members of its tracks, or every member when it is open
+    // to all. Members without a linked GitHub login are added the day
+    // they link one.
+    if new.author_login.is_none() {
+        tracing::info!(project = %new.project_id, "github: author has no linked GitHub login yet");
     }
+    add_collaborators(&github, &repo.name, &concerned_logins(state.pool(), new.project_id).await);
 
     // The webhook is what makes commits in this repository pay XP. A
     // localhost origin can never receive one, so do not install a hook
@@ -783,6 +833,121 @@ pub async fn grant_repo_access(state: &crate::state::AppState, project_id: uuid:
     if let Err(e) = github.add_collaborator(repo, &login).await {
         tracing::warn!(error = %e, repo, login, "github: contributor not given access");
     }
+}
+
+/// Members a project concerns who have linked a GitHub login: its
+/// contributors, the members of its tracks, or every member when it is
+/// open to all.
+async fn concerned_logins(pool: &sqlx::PgPool, project_id: uuid::Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        r#"
+        SELECT u.github_username
+          FROM users u, projects p
+         WHERE p.id = $1
+           AND u.github_username IS NOT NULL
+           AND NOT u.candidate
+           AND (p.open_to_all
+                OR EXISTS (SELECT 1 FROM project_contributors c
+                            WHERE c.project_id = p.id AND c.user_id = u.id)
+                OR EXISTS (SELECT 1 FROM track_memberships m
+                             JOIN project_tracks pt ON pt.track = m.track
+                            WHERE pt.project_id = p.id AND m.user_id = u.id
+                              AND m.left_at IS NULL))
+        "#,
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, project = %project_id, "github: members of the project not listed");
+        Vec::new()
+    })
+}
+
+/// Repositories of the projects a member is concerned by.
+async fn repos_of_member(pool: &sqlx::PgPool, user_id: uuid::Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        r#"
+        SELECT p.github_repo_url
+          FROM projects p
+         WHERE p.github_repo_url IS NOT NULL
+           AND (p.open_to_all
+                OR EXISTS (SELECT 1 FROM project_contributors c
+                            WHERE c.project_id = p.id AND c.user_id = $1)
+                OR EXISTS (SELECT 1 FROM track_memberships m
+                             JOIN project_tracks pt ON pt.track = m.track
+                            WHERE pt.project_id = p.id AND m.user_id = $1
+                              AND m.left_at IS NULL))
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "github: projects of the member not listed");
+        Vec::new()
+    })
+}
+
+/// Give each login push access, logging what GitHub refuses.
+fn add_collaborators(github: &GitHub, repo: &str, logins: &[String]) {
+    for login in logins {
+        let (github, repo, login) = (github.clone(), repo.to_string(), login.clone());
+        tokio::spawn(async move {
+            if let Err(e) = github.add_collaborator(&repo, &login).await {
+                tracing::warn!(error = %e, repo, login, "github: collaborator not added");
+            }
+        });
+    }
+}
+
+/// Whether the organisation defaults were already locked by this process.
+static ORG_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Bring a member's GitHub rights in line with the platform: membership
+/// of the organisation (an invitation the first time; admin for the
+/// Bureau, plain member otherwise) when `membership` is set, then push
+/// access to every project repository they are concerned by.
+///
+/// Runs in the background: GitHub being slow or refusing must never fail
+/// the action that called it. Does nothing for a candidate or a member
+/// without a linked login.
+pub fn sync_member(state: &crate::state::AppState, user_id: uuid::Uuid, membership: bool) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Some(github) = state.github() else { return };
+        let row: Option<(Option<String>, bool)> =
+            sqlx::query_as("SELECT github_username, candidate FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(state.pool())
+                .await
+                .ok()
+                .flatten();
+        let Some((Some(login), false)) = row else { return };
+
+        if membership {
+            if !ORG_LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+                match github.lock_org_defaults().await {
+                    Ok(()) => ORG_LOCKED.store(true, std::sync::atomic::Ordering::Relaxed),
+                    Err(e) => tracing::warn!(error = %e, "github: organisation defaults not locked"),
+                }
+            }
+            let bureau = crate::db::queries::users::offices_of(state.pool(), user_id)
+                .await
+                .map(|o| o.iter().any(|b| b.holds_office()))
+                .unwrap_or(false);
+            match github.set_org_membership(&login, bureau).await {
+                Ok(()) => tracing::info!(login, bureau, "github: organisation membership set"),
+                Err(e) => tracing::warn!(error = %e, login, "github: organisation membership not set"),
+            }
+        }
+
+        for url in repos_of_member(state.pool(), user_id).await {
+            if let Some(repo) = crate::db::queries::projects::repo_name_from_url(&url) {
+                add_collaborators(&github, repo, std::slice::from_ref(&login));
+            }
+        }
+    });
 }
 
 #[cfg(test)]

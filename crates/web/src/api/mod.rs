@@ -1232,3 +1232,15 @@ pub struct JamView {
     /// Winners, once published.
     pub results: Vec<JamResult>,
 }
+
+/// What the caller may create: the tracks they may attach a project to,
+/// and whether they may open one to every member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCreationRights {
+    /// Track identifiers, in the canonical order.
+    pub tracks: Vec<String>,
+    /// May open a project to every member.
+    pub open_to_all: bool,
+    /// The caller has linked a GitHub account.
+    pub has_github: bool,
+}

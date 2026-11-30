@@ -143,7 +143,7 @@ async fn create(
     Json(body): Json<projects::NewProject>,
 ) -> WebResult<Json<CreatedResponse>> {
     let authority = users::load_authority(state.pool(), user.id).await?;
-    if !authority.can(Action::CreateProject) {
+    if !projects::may_create(&body, &authority) {
         return Err(WebError::Forbidden);
     }
     let id = projects::create(state.pool(), user.id, &body).await?;
@@ -183,9 +183,6 @@ async fn add_contributor(
     Json(body): Json<ContributorBody>,
 ) -> WebResult<Json<serde_json::Value>> {
     let authority = users::load_authority(state.pool(), user.id).await?;
-    if !authority.can(Action::CreateProject) {
-        return Err(WebError::Forbidden);
-    }
     // Only the team credits people, and only while the project can change.
     let detail = projects::detail(state.pool(), id).await?;
     if !projects::may_manage(&detail, user.id, &authority) || !projects::is_editable(&detail) {

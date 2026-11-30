@@ -54,6 +54,12 @@ pub struct ProjectSummary {
     pub short_description: Option<String>,
     /// Primary track.
     pub primary_track: String,
+    /// Other tracks the project concerns, beside the primary one.
+    #[serde(default)]
+    pub other_tracks: Vec<String>,
+    /// Open to every member, whatever their tracks.
+    #[serde(default)]
+    pub open_to_all: bool,
     /// Lifecycle status.
     pub status: String,
     /// Cosmetic tier.
@@ -353,6 +359,12 @@ pub struct NewProject {
     pub long_description: Option<String>,
     /// Primary track.
     pub primary_track: String,
+    /// Other tracks the project concerns, beside the primary one.
+    #[serde(default)]
+    pub other_tracks: Vec<String>,
+    /// Open to every member, whatever their tracks.
+    #[serde(default)]
+    pub open_to_all: bool,
     /// Epitech level, if applicable.
     pub epitech_level: Option<String>,
     /// Block number 1-8, if applicable.
@@ -363,6 +375,35 @@ pub struct NewProject {
     pub itch_url: Option<String>,
 }
 
+impl NewProject {
+    /// Every track the project concerns, the primary one first, each once.
+    #[must_use]
+    pub fn tracks(&self) -> Vec<&str> {
+        let mut out = vec![self.primary_track.as_str()];
+        for t in &self.other_tracks {
+            if !out.contains(&t.as_str()) {
+                out.push(t.as_str());
+            }
+        }
+        out
+    }
+}
+
+/// Whether `authority` may create this project: every track it concerns
+/// must be one they may create for, and opening it to everybody is for
+/// the President, the Vice-President and the Secretary.
+#[must_use]
+pub fn may_create(project: &NewProject, authority: &gamecloud_shared::roles::Authority) -> bool {
+    use gamecloud_shared::roles::Action;
+    if project.open_to_all && !authority.can(Action::CreateOpenProject) {
+        return false;
+    }
+    project
+        .tracks()
+        .into_iter()
+        .all(|t| Track::parse(t).is_some_and(|t| authority.can(Action::CreateProjectFor(t))))
+}
+
 /// Validate a project definition.
 ///
 /// # Errors
@@ -371,10 +412,10 @@ pub fn validate(project: &NewProject) -> WebResult<()> {
     if project.name.trim().is_empty() {
         return Err(WebError::Validation("name must not be empty".into()));
     }
-    if Track::parse(&project.primary_track).is_none() {
-        return Err(WebError::Domain(DomainError::UnknownTrack(
-            project.primary_track.clone(),
-        )));
+    for track in project.tracks() {
+        if Track::parse(track).is_none() {
+            return Err(WebError::Domain(DomainError::UnknownTrack(track.to_string())));
+        }
     }
     if let Some(level) = &project.epitech_level {
         if !matches!(level.as_str(), "Tek1" | "Tek2" | "Tek3" | "Master") {
@@ -417,8 +458,8 @@ pub async fn create(pool: &PgPool, author: Uuid, project: &NewProject) -> WebRes
         r#"
         INSERT INTO projects (name, short_description, long_description, primary_track,
                               epitech_level, block_number, github_repo_url, itch_url,
-                              status, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9)
+                              status, created_by, open_to_all)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10)
         RETURNING id
         "#,
     )
@@ -431,10 +472,21 @@ pub async fn create(pool: &PgPool, author: Uuid, project: &NewProject) -> WebRes
     .bind(&project.github_repo_url)
     .bind(&project.itch_url)
     .bind(author)
+    .bind(project.open_to_all)
     .fetch_one(&mut *tx)
     .await?;
 
-    let mut tx = pool.begin().await?;
+    // One transaction for the whole creation. A second `begin()` here
+    // used to drop the first, rolling the project back before its
+    // creator was credited on it.
+    for track in project.tracks() {
+        sqlx::query("INSERT INTO project_tracks (project_id, track) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(id)
+            .bind(track)
+            .execute(&mut *tx)
+            .await?;
+    }
+
     sqlx::query(
         r#"
         INSERT INTO project_contributors (project_id, user_id, track, role_in_project)
@@ -454,7 +506,12 @@ pub async fn create(pool: &PgPool, author: Uuid, project: &NewProject) -> WebRes
         "project.created",
         Some("project"),
         Some(id),
-        serde_json::json!({ "name": project.name, "track": project.primary_track }),
+        serde_json::json!({
+            "name": project.name,
+            "track": project.primary_track,
+            "tracks": project.tracks(),
+            "open_to_all": project.open_to_all,
+        }),
     )
     .await?;
 
@@ -1029,11 +1086,50 @@ mod tests {
             short_description: Some("Un RPG narratif".into()),
             long_description: None,
             primary_track: "Narrative".into(),
+            other_tracks: vec![],
+            open_to_all: false,
             epitech_level: Some("Tek2".into()),
             block_number: Some(3),
             github_repo_url: Some("https://github.com/gamecloud/aevaryn".into()),
             itch_url: None,
         }
+    }
+
+
+    #[test]
+    fn tracks_lists_the_primary_first_and_each_once() {
+        let mut p = sample();
+        p.other_tracks = vec!["Audio".into(), "Narrative".into(), "Audio".into()];
+        assert_eq!(p.tracks(), vec!["Narrative", "Audio"]);
+    }
+
+    #[test]
+    fn an_unknown_secondary_track_is_refused() {
+        let mut p = sample();
+        p.other_tracks = vec!["Cuisine".into()];
+        assert!(validate(&p).is_err());
+    }
+
+    #[test]
+    fn a_co_lead_creates_only_inside_their_tracks() {
+        use gamecloud_shared::roles::{Authority, GlobalRank, TrackMembership, TrackRole};
+        let co_lead = Authority {
+            rank: GlobalRank::Initiate,
+            offices: vec![],
+            tracks: vec![
+                TrackMembership { track: Track::Narrative, role: TrackRole::CoLead },
+                TrackMembership { track: Track::Audio, role: TrackRole::Lead },
+            ],
+        };
+        let mut p = sample();
+        assert!(may_create(&p, &co_lead));
+        p.other_tracks = vec!["Audio".into()];
+        assert!(may_create(&p, &co_lead));
+        p.other_tracks = vec!["Engineering".into()];
+        assert!(!may_create(&p, &co_lead));
+        p.other_tracks = vec![];
+        p.open_to_all = true;
+        assert!(!may_create(&p, &co_lead));
     }
 
     #[test]

@@ -13,12 +13,12 @@ use crate::{
     components::ui::{
         vocab::{badge_icon, plain_title, role_title, track_icon_by_id, track_name},
         xp::{rank_percent, streak_caption, xp_caption},
-        Avatar, AvatarSize, Button, ButtonLink, Card, CardGrid, Cluster, DenseList, EmptyState, ErrorState, Fact,
-        Facts, Icon, IconName, ListRow, Page, Panel, Quote, PageHeader, PageSkeleton, Pattern, RowValue,
+        Avatar, AvatarSize, Button, ButtonKind, ButtonLink, Card, CardGrid, Cluster, DenseList, EmptyState, ErrorState, Fact,
+        Facts, Field, Form, FormActions, Icon, IconName, ListRow, Notice, NoticeKind, Page, Panel, Quote, PageHeader, PageSkeleton, Pattern, RowValue,
         Section, SegmentedControl, SignInState, Stack, StreakMarks, Tag, TagKind, TabPanel, TitleLadder, XpProgress,
         segment_with_icon,
     },
-    server_fns::{get_my_rights, get_sheet},
+    server_fns::{get_my_rights, get_sheet, set_github_account},
 };
 
 /// The member's tracks, each with the bar to its next title.
@@ -88,6 +88,71 @@ fn Rights() -> impl IntoView {
                 }.into_any()
             })}
         </Suspense>
+    }
+}
+
+/// The member's GitHub account: what credits their commits, invites them
+/// into the association's organisation and opens their project
+/// repositories to them.
+#[component]
+fn GithubAccount(
+    /// The login already linked, if any.
+    current: Option<String>,
+) -> impl IntoView {
+    let (login, set_login) = signal(current.clone().unwrap_or_default());
+    let (linked, set_linked) = signal(current);
+    let save = Action::new(move |value: &String| {
+        let value = value.clone();
+        async move { set_github_account(value).await }
+    });
+    let feedback = Memo::new(move |_| {
+        save.value().get().map(|r| {
+            r.map_err(|e| {
+                let e = e.to_string();
+                e.split_once("server function: ").map_or(e.clone(), |(_, m)| m.to_string())
+            })
+        })
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(_)) = save.value().get() {
+            set_linked.set(Some(login.get_untracked().trim().to_string()));
+        }
+    });
+    view! {
+        <Section title="Compte GitHub"
+            lead="Il sert à créditer tes commits en XP, à t'inviter dans l'organisation GitHub de l'association et à t'ouvrir les dépôts des projets de tes tracks.">
+            <Form on:submit=move |ev| {
+                ev.prevent_default();
+                if !login.get().trim().is_empty() {
+                    save.dispatch(login.get());
+                }
+            }>
+                <Field id="profil-github" label="Nom d'utilisateur GitHub" hint="Ou le lien de ton profil GitHub.">
+                    <input id="profil-github" class="ui-control" type="text" placeholder="mon-pseudo"
+                        autocomplete="username"
+                        prop:value=move || login.get() on:input=move |ev| set_login.set(event_target_value(&ev)) />
+                </Field>
+                <FormActions>
+                    <Button kind=ButtonKind::Primary button_type="submit" icon=IconName::Check
+                        disabled=Signal::derive(move || save.pending().get())>
+                        {move || if save.pending().get() {
+                            "Enregistrement…"
+                        } else if linked.get().is_some() {
+                            "Changer de compte"
+                        } else {
+                            "Lier mon compte"
+                        }}
+                    </Button>
+                </FormActions>
+            </Form>
+            {move || match feedback.get() {
+                Some(Ok(m)) => view! { <Notice kind=NoticeKind::Success>{m}</Notice> }.into_any(),
+                Some(Err(m)) => view! { <Notice kind=NoticeKind::Error>{m}</Notice> }.into_any(),
+                None => linked.get().map(|l| view! {
+                    <p class="ui-meta">{format!("Compte lié : {l}")}</p>
+                }).into_any(),
+            }}
+        </Section>
     }
 }
 
@@ -189,6 +254,7 @@ fn SheetBody(
     let (percent, caption, streak) = (rank_percent(&me), xp_caption(&me), streak_caption(&me));
     let (tab, set_tab) = signal("titres".to_string());
     let (name, avatar, total_xp, streak_days) = (me.display_name.clone(), me.avatar_url.clone(), format_xp(me.xp_total), me.streak_days);
+    let github = me.github_username.clone();
 
     view! {
         <Page pattern=Pattern::Detail>
@@ -213,6 +279,7 @@ fn SheetBody(
                     {place.map(|p| view! { <Fact label="Classement" value=p /> })}
                 </Facts>
             </Stack></Panel>
+            <GithubAccount current=github />
             <SegmentedControl label="Sections du profil" options=vec![
                 segment_with_icon("titres", "Titres", IconName::Crown),
                 segment_with_icon("tracks", "Tracks", IconName::Compass),

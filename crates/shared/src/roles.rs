@@ -858,6 +858,19 @@ impl Authority {
         self.holds(|b| matches!(b, BureauRole::President | BureauRole::VicePresident))
     }
 
+    /// Whether the user may create a project for any track, or for the
+    /// whole association: the President, the Vice-President and the
+    /// Secretary. Everybody else creates for the tracks they lead.
+    #[must_use]
+    pub fn can_create_any_project(&self) -> bool {
+        self.holds(|b| {
+            matches!(
+                b,
+                BureauRole::President | BureauRole::VicePresident | BureauRole::Secretary
+            )
+        })
+    }
+
     /// Whether the user holds any executive bureau office.
     #[must_use]
     pub fn is_executive(&self) -> bool {
@@ -886,7 +899,17 @@ impl Authority {
             // something a member may do at any point, not a step they
             // must clear once.
             Action::SubmitEpitechEmail | Action::CompleteOnboarding => true,
-            Action::CreateProject => self.rank >= GlobalRank::JuniorDev,
+            // A project belongs to tracks: their Lead and co-Lead start it.
+            // The President, the Vice-President and the Secretary start
+            // one for any track, or for everybody.
+            Action::CreateProject => {
+                self.can_create_any_project()
+                    || Track::ALL.iter().any(|t| self.has_track_role(*t, TrackRole::CoLead))
+            }
+            Action::CreateProjectFor(t) => {
+                self.can_create_any_project() || self.has_track_role(t, TrackRole::CoLead)
+            }
+            Action::CreateOpenProject => self.can_create_any_project(),
             Action::SubmitProjectForReview => self.rank >= GlobalRank::JuniorDev,
             Action::ReviewProjectForTrack(t) => self.has_track_role(t, TrackRole::Reviewer),
             Action::PublishProjectAsReleased(t) => self.has_track_role(t, TrackRole::Lead),
@@ -961,10 +984,15 @@ impl Authority {
         let mut out = Vec::new();
         let mut push = |what: String, because: String| out.push(Right { what, because });
 
-        if self.can(Action::CreateProject) {
+        if let Some(office) = self.office_where(|b| {
+            matches!(
+                b,
+                BureauRole::President | BureauRole::VicePresident | BureauRole::Secretary
+            )
+        }) {
             push(
-                "Créer un projet et le soumettre à la relecture".into(),
-                format!("ton rang, {}", undecorated(self.rank.title())),
+                "Créer un projet pour n'importe quelle track, ou pour tout le monde".into(),
+                undecorated(office.title()).to_string(),
             );
         }
 
@@ -973,6 +1001,12 @@ impl Authority {
                 continue;
             };
             let role = m.role.title_fr();
+            if !self.can_create_any_project() && self.has_track_role(t, TrackRole::CoLead) {
+                push(
+                    format!("Créer des projets pour la track {}", t.as_str()),
+                    format!("{role} de la track"),
+                );
+            }
             if self.can(Action::PublishProjectAsReleased(t)) {
                 push(
                     format!("Publier les projets de la track {}", t.as_str()),
@@ -1136,8 +1170,12 @@ pub enum Action {
     SubmitEpitechEmail,
     /// Complete the 3-step onboarding (track choice + profile).
     CompleteOnboarding,
-    /// Create a new project in `Draft` status.
+    /// Create a new project in `Draft` status, for at least one track.
     CreateProject,
+    /// Create a project attached to this track.
+    CreateProjectFor(Track),
+    /// Create a project open to every member, whatever their tracks.
+    CreateOpenProject,
     /// Move a project from `Draft` to `InReview`.
     SubmitProjectForReview,
     /// Submit an Approve/Reject/NotApplicable verdict for a specific
@@ -1436,7 +1474,6 @@ mod tests {
             tracks: vec![],
         };
         assert!(member.can(Action::ViewPublicProjects));
-        assert!(member.can(Action::CreateProject));
         assert!(member.can(Action::SubmitProjectForReview));
     }
 
@@ -1494,4 +1531,43 @@ mod tests {
             assert!(!specializations_for(t).is_empty(), "track {t:?} empty");
         }
     }
+
+    #[test]
+    fn track_leads_create_projects_for_their_track_only() {
+        let co_lead = Authority {
+            rank: GlobalRank::Legend,
+            offices: vec![],
+            tracks: vec![TrackMembership { track: Track::Audio, role: TrackRole::CoLead }],
+        };
+        assert!(co_lead.can(Action::CreateProject));
+        assert!(co_lead.can(Action::CreateProjectFor(Track::Audio)));
+        assert!(!co_lead.can(Action::CreateProjectFor(Track::Engineering)));
+        assert!(!co_lead.can(Action::CreateOpenProject));
+    }
+
+    #[test]
+    fn xp_alone_no_longer_creates_projects() {
+        let veteran = Authority {
+            rank: GlobalRank::Legend,
+            offices: vec![],
+            tracks: vec![TrackMembership { track: Track::Audio, role: TrackRole::Mentor }],
+        };
+        assert!(!veteran.can(Action::CreateProject));
+        assert!(!veteran.can(Action::CreateProjectFor(Track::Audio)));
+    }
+
+    #[test]
+    fn president_vice_president_and_secretary_create_for_everything() {
+        for office in [BureauRole::President, BureauRole::VicePresident, BureauRole::Secretary] {
+            let a = Authority { rank: GlobalRank::Initiate, offices: vec![office], tracks: vec![] };
+            assert!(a.can(Action::CreateOpenProject), "{office:?}");
+            for t in Track::ALL {
+                assert!(a.can(Action::CreateProjectFor(t)), "{office:?} {t:?}");
+            }
+        }
+        let treasurer =
+            Authority { rank: GlobalRank::Legend, offices: vec![BureauRole::Treasurer], tracks: vec![] };
+        assert!(!treasurer.can(Action::CreateProject));
+    }
+
 }

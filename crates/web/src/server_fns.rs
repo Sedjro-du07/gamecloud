@@ -641,6 +641,8 @@ pub async fn join_track(
         )
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
+        // The track's project repositories open to them.
+        crate::services::github::sync_member(&state, user_id, false);
         return Ok(());
     }
 
@@ -1121,6 +1123,8 @@ pub async fn create_project(
     name: String,
     short_description: String,
     primary_track: String,
+    other_tracks: String,
+    open_to_all: bool,
     epitech_level: String,
 ) -> Result<String, ServerFnError> {
     #[cfg(feature = "ssr")]
@@ -1137,7 +1141,7 @@ pub async fn create_project(
             .map_err(|e| ServerFnError::new(e.to_string()))?;
         if !authority.can(Action::CreateProject) {
             return Err(ServerFnError::new(
-                "il faut le rang Compagnon de Guilde (400 XP) pour créer un projet",
+                "Seuls les responsables et co-responsables de track, le Président, le Vice-Président et le Secrétaire créent des projets.",
             ));
         }
 
@@ -1147,11 +1151,26 @@ pub async fn create_project(
                 .then_some(short_description),
             long_description: None,
             primary_track,
+            other_tracks: other_tracks
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect(),
+            open_to_all,
             epitech_level: (!epitech_level.trim().is_empty()).then_some(epitech_level),
             block_number: None,
             github_repo_url: None,
             itch_url: None,
         };
+
+        if !crate::db::queries::projects::may_create(&new, &authority) {
+            return Err(ServerFnError::new(if new.open_to_all {
+                "Seuls le Président, le Vice-Président et le Secrétaire ouvrent un projet à tout le monde."
+            } else {
+                "Tu ne peux créer un projet que pour les tracks dont tu es responsable ou co-responsable."
+            }));
+        }
 
         let id = crate::db::queries::projects::create(state.pool(), user_id, &new)
             .await
@@ -1181,7 +1200,104 @@ pub async fn create_project(
 
     #[cfg(not(feature = "ssr"))]
     {
-        let _ = (name, short_description, primary_track, epitech_level);
+        let _ = (name, short_description, primary_track, other_tracks, open_to_all, epitech_level);
+        Ok(String::new())
+    }
+}
+
+/// The tracks the caller may create a project for, and whether they may
+/// open one to everybody.
+///
+/// # Errors
+/// Returns a `ServerFnError` on database failure.
+#[server(GetProjectCreationRights, "/_fn")]
+pub async fn get_project_creation_rights() -> Result<crate::api::ProjectCreationRights, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        use gamecloud_shared::roles::{Action, Track};
+
+        let Some(state) = ctx::state() else {
+            return Ok(crate::api::ProjectCreationRights::default());
+        };
+        let Some(user_id) = ctx::current_user_id(&state).await else {
+            return Ok(crate::api::ProjectCreationRights::default());
+        };
+        let authority = crate::db::queries::users::load_authority(state.pool(), user_id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        let has_github = crate::db::queries::users::find_by_id(state.pool(), user_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|u| u.github_username)
+            .is_some();
+        return Ok(crate::api::ProjectCreationRights {
+            tracks: Track::ALL
+                .iter()
+                .filter(|t| authority.can(Action::CreateProjectFor(**t)))
+                .map(|t| t.as_str().to_string())
+                .collect(),
+            open_to_all: authority.can(Action::CreateOpenProject),
+            has_github,
+        });
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        Ok(crate::api::ProjectCreationRights::default())
+    }
+}
+
+/// Link the caller's GitHub account. It credits their commits, invites
+/// them into the association's GitHub organisation and gives them push
+/// access to the repositories of their projects.
+///
+/// # Errors
+/// Returns a `ServerFnError` for an invalid login, or one already linked
+/// to another member.
+#[server(SetGithubAccount, "/_fn")]
+pub async fn set_github_account(login: String) -> Result<String, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let user_id = ctx::current_user_id(&state)
+            .await
+            .ok_or_else(|| ServerFnError::new("Connecte-toi d'abord."))?;
+        // A pasted profile link works as well as the bare login.
+        let login = login
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('@')
+            .to_string();
+        let update = crate::db::queries::users::ProfileUpdate {
+            github_username: Some(login.clone()),
+            ..Default::default()
+        };
+        crate::db::queries::users::update_profile(state.pool(), user_id, &update)
+            .await
+            .map_err(|e| {
+                ServerFnError::new(match e {
+                    crate::error::WebError::Validation(_) => {
+                        "Ce nom d'utilisateur GitHub n'est pas valide.".to_string()
+                    }
+                    crate::error::WebError::Conflict(_) => {
+                        "Ce compte GitHub est déjà lié à un autre membre.".to_string()
+                    }
+                    other => other.to_string(),
+                })
+            })?;
+        crate::services::github::sync_member(&state, user_id, true);
+        return Ok(format!(
+            "Compte GitHub {login} lié. Une invitation à rejoindre l'organisation de l'association t'est envoyée : accepte-la depuis l'e-mail de GitHub ou sur github.com."
+        ));
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = login;
         Ok(String::new())
     }
 }
@@ -2458,8 +2574,6 @@ pub async fn add_contributor(
 ) -> Result<(), ServerFnError> {
     #[cfg(feature = "ssr")]
     {
-        use gamecloud_shared::roles::Action;
-
         let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
         let user_id = ctx::current_user_id(&state)
             .await
@@ -2468,9 +2582,6 @@ pub async fn add_contributor(
         let authority = crate::db::queries::users::load_authority(state.pool(), user_id)
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?;
-        if !authority.can(Action::CreateProject) {
-            return Err(ServerFnError::new("rang insuffisant"));
-        }
 
         let id = project_id
             .parse::<uuid::Uuid>()
@@ -3702,6 +3813,10 @@ pub async fn appoint_bureau(
         )
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+        // Admin of the GitHub organisation while in the Bureau, plain
+        // member otherwise.
+        crate::services::github::sync_member(&state, target, true);
 
         let holds = if now_labels.is_empty() {
             "aucun office".to_string()

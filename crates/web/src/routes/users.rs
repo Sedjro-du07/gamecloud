@@ -116,6 +116,9 @@ async fn update_me(
     Json(update): Json<users::ProfileUpdate>,
 ) -> WebResult<Json<ProfileResponse>> {
     users::update_profile(state.pool(), user.id, &update).await?;
+    if update.github_username.is_some() {
+        crate::services::github::sync_member(&state, user.id, true);
+    }
     Ok(Json(build_profile(&state, user.id).await?))
 }
 
@@ -206,6 +209,7 @@ async fn join_track(
         body.specialization.as_deref(),
     )
     .await?;
+    crate::services::github::sync_member(&state, user.id, false);
 
     Ok(Json(membership))
 }
