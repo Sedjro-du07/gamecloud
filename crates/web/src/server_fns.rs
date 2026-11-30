@@ -3114,6 +3114,121 @@ pub async fn get_event_attendees(id: String) -> Result<Vec<EventAttendee>, Serve
     }
 }
 
+/// The event, when the caller may take its attendance: the right to mint
+/// its QR code, or to manage it.
+#[cfg(feature = "ssr")]
+async fn attendance_event(
+    state: &crate::state::AppState,
+    user_id: uuid::Uuid,
+    event_id: &str,
+) -> Result<crate::db::queries::events::EventRow, ServerFnError> {
+    use gamecloud_shared::roles::Action;
+    let id = event_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| ServerFnError::new("événement inconnu"))?;
+    let event = crate::db::queries::events::find(state.pool(), id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let authority = crate::db::queries::users::load_authority(state.pool(), user_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if !(authority.can(Action::GenerateQrToken) || authority.can(Action::ManageEvents(scope_of(&event)))) {
+        return Err(ServerFnError::new("réservé aux organisateurs de cet événement"));
+    }
+    Ok(event)
+}
+
+/// Every member, ticked when already present at this event.
+///
+/// # Errors
+/// Returns a `ServerFnError` on a missing right or an unknown event.
+#[server(GetEventRoll, "/_fn")]
+pub async fn get_event_roll(event_id: String) -> Result<Vec<crate::api::RollEntry>, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let user_id = ctx::current_user_id(&state)
+            .await
+            .ok_or_else(|| ServerFnError::new("not signed in"))?;
+        let event = attendance_event(&state, user_id, &event_id).await?;
+        let rows = crate::db::queries::qr::roll_call(state.pool(), event.id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        return Ok(rows
+            .into_iter()
+            .map(|r| crate::api::RollEntry {
+                key: r.user_id.to_string(),
+                name: r.display_name,
+                username: r.username,
+                present: r.present,
+                manual: r.manual,
+            })
+            .collect());
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = event_id;
+        Ok(Vec::new())
+    }
+}
+
+/// Mark members present by hand, for an event that has started. They get
+/// the same attendance and XP as a scan.
+///
+/// `members` is a comma-separated list of roll-call keys.
+///
+/// # Errors
+/// Returns a `ServerFnError` on a missing right, a cancelled or future
+/// event, or an unreachable database.
+#[server(MarkEventAttendance, "/_fn")]
+pub async fn mark_event_attendance(event_id: String, members: String) -> Result<u32, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let user_id = ctx::current_user_id(&state)
+            .await
+            .ok_or_else(|| ServerFnError::new("not signed in"))?;
+        let event = attendance_event(&state, user_id, &event_id).await?;
+        if event.cancelled_at.is_some() {
+            return Err(ServerFnError::new("cet événement est annulé"));
+        }
+        if event.starts_at > chrono::Utc::now() {
+            return Err(ServerFnError::new("l'événement n'a pas encore commencé"));
+        }
+        let ids: Vec<uuid::Uuid> = members
+            .split(',')
+            .filter_map(|k| k.trim().parse().ok())
+            .collect();
+        if ids.is_empty() {
+            return Err(ServerFnError::new("coche au moins un membre"));
+        }
+        let marked = crate::db::queries::qr::mark_present(
+            state.pool(),
+            state.channels(),
+            &crate::db::queries::qr::RollEvent {
+                id: event.id,
+                title: &event.title,
+                attendance_type: crate::db::queries::events::attendance_type(&event.kind),
+                xp: event.xp_reward,
+                starts_at: event.starts_at,
+            },
+            &ids,
+            user_id,
+        )
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        tracing::info!(event = %event.id, marked, "attendance marked by hand");
+        return Ok(marked);
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = (event_id, members);
+        Err(ServerFnError::new("ssr only"))
+    }
+}
+
 /// Mint a QR code for an event.
 ///
 /// The code encodes a *link* to the scan page, not the raw token: every
@@ -3176,11 +3291,12 @@ pub async fn generate_event_qr(
         let ttl = u64::try_from(minutes.clamp(1, 1440)).unwrap_or(60) * 60;
 
         let qr_id = uuid::Uuid::new_v4();
+        let attendance_type = crate::db::queries::events::attendance_type(&event.kind);
         let (token, exp) = crate::services::jwt::issue_qr(
             &state.config().jwt_secret,
             qr_id,
             &event.title,
-            &event.kind,
+            attendance_type,
             event.xp_reward,
             ttl,
         )
@@ -3191,7 +3307,7 @@ pub async fn generate_event_qr(
             &crate::db::queries::qr::NewQrToken {
                 token: &token,
                 event_name: &event.title,
-                event_type: &event.kind,
+                event_type: attendance_type,
                 xp_value: event.xp_reward,
                 created_by: user_id,
                 expires_at: exp,

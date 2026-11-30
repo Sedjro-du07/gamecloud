@@ -217,6 +217,16 @@ fn FieldsSection() -> impl IntoView {
                 <Field id="demo-file" label="Sujet (PDF)">
                     <input id="demo-file" class="ui-control" type="file" accept=".pdf" />
                 </Field>
+                <Field id="demo-roll" label="Liste à cocher (appel)" wide=true>
+                    <ul id="demo-roll" class="ui-checklist">
+                        <li><label class="ui-checklist__item"><input type="checkbox" checked=true disabled=true />
+                            <span class="ui-checklist__name">"Fred"<span class="ui-checklist__sub">"fred040 · a scanné"</span></span></label></li>
+                        <li><label class="ui-checklist__item"><input type="checkbox" checked=true />
+                            <span class="ui-checklist__name">"Yange"<span class="ui-checklist__sub">"yange4legend"</span></span></label></li>
+                        <li><label class="ui-checklist__item"><input type="checkbox" />
+                            <span class="ui-checklist__name">"Crimad"<span class="ui-checklist__sub">"crimad"</span></span></label></li>
+                    </ul>
+                </Field>
                 <Field id="demo-notes" label="Consignes (optionnel)">
                     <textarea id="demo-notes" class="ui-control" rows="3"
                         placeholder="Ce qu'il faut rendre, sous quelle forme…"></textarea>

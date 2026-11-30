@@ -28,7 +28,7 @@ use crate::{
     },
     server_fns::{
         cancel_event, delete_event, generate_event_qr, get_calendar, get_calendar_rights,
-        get_event_attendees, get_me, save_event,
+        get_event_attendees, get_event_roll, get_me, mark_event_attendance, save_event,
     },
 };
 
@@ -330,6 +330,110 @@ fn QrPanel(
     }
 }
 
+/// Marking members present by hand, when the QR code could not be used.
+/// Ticked members get exactly what a scan gives.
+#[component]
+fn RollCall(
+    /// Event.
+    event_id: String,
+    /// A cancelled event takes no attendance.
+    cancelled: bool,
+    /// Asks the page to reload once someone is marked.
+    on_changed: Callback<()>,
+) -> impl IntoView {
+    let id = StoredValue::new(event_id);
+    let (open, set_open) = signal(false);
+    let (picked, set_picked) = signal(Vec::<String>::new());
+    let (error, set_error) = signal(Option::<String>::None);
+    let roll = Resource::new(
+        move || (open.get(), id.get_value()),
+        |(open, id)| async move { if open { get_event_roll(id).await } else { Ok(Vec::new()) } },
+    );
+    let mark = Action::new(move |(id, keys): &(String, String)| {
+        let (id, keys) = (id.clone(), keys.clone());
+        async move { mark_event_attendance(id, keys).await }
+    });
+    Effect::new(move |_| match mark.value().get() {
+        Some(Ok(_)) => {
+            set_picked.set(Vec::new());
+            roll.refetch();
+            on_changed.run(());
+        }
+        Some(Err(e)) => set_error.set(Some(e.to_string())),
+        None => {}
+    });
+    let toggle = move |key: String, on: bool| {
+        set_picked.update(|list| {
+            list.retain(|k| *k != key);
+            if on {
+                list.push(key);
+            }
+        });
+    };
+    view! {
+        <Stack gap=Gap::Tight>
+            <h3 class="ui-h3">"Marquer présent"</h3>
+            <p class="ui-meta">"Si le code n'a pas pu être scanné : coche les membres présents. Ils reçoivent la même présence et le même XP qu'un scan, datés du jour de l'événement."</p>
+            <Show when=move || open.get() fallback=move || view! {
+                <Cluster>
+                    <Button icon=IconName::Users disabled=cancelled on:click=move |_| set_open.set(true)>"Faire l'appel"</Button>
+                </Cluster>
+            }>
+                <Suspense fallback=|| view! { <RowsSkeleton rows=3 /> }>
+                    {move || roll.get().map(|result| match result {
+                        Err(e) => view! { <ErrorText message=e.to_string() /> }.into_any(),
+                        Ok(list) => view! {
+                            <ul class="ui-checklist" aria-label="Membres">
+                                {list.into_iter().map(|m| {
+                                    let key = StoredValue::new(m.key.clone());
+                                    let status = if m.manual { Some("marqué présent") } else if m.present { Some("a scanné") } else { None };
+                                    // The username only when the shown name is something else.
+                                    let who = (m.name != m.username).then(|| m.username.clone());
+                                    let sub = match (who, status) {
+                                        (Some(w), Some(st)) => format!("{w} · {st}"),
+                                        (Some(w), None) => w,
+                                        (None, Some(st)) => st.to_string(),
+                                        (None, None) => String::new(),
+                                    };
+                                    let present = m.present;
+                                    view! {
+                                        <li><label class="ui-checklist__item">
+                                            <input type="checkbox" disabled=present
+                                                prop:checked=move || present || picked.get().contains(&key.get_value())
+                                                on:change=move |ev| toggle(key.get_value(), event_target_checked(&ev)) />
+                                            <span class="ui-checklist__name">{m.name}<span class="ui-checklist__sub">{sub}</span></span>
+                                        </label></li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any(),
+                    })}
+                </Suspense>
+                {move || error.get().map(|message| view! { <ErrorText message /> })}
+                <Cluster>
+                    <Button kind=ButtonKind::Primary icon=IconName::Users
+                        disabled=Signal::derive(move || mark.pending().get() || picked.get().is_empty())
+                        on:click=move |_| {
+                            set_error.set(None);
+                            mark.dispatch((id.get_value(), picked.get().join(",")));
+                        }>
+                        {move || match (mark.pending().get(), picked.get().len()) {
+                            (true, _) => "Enregistrement…".to_string(),
+                            (false, 0) => "Marquer présent".to_string(),
+                            (false, 1) => "Marquer 1 membre présent".to_string(),
+                            (false, n) => format!("Marquer {n} membres présents"),
+                        }}
+                    </Button>
+                    <Button kind=ButtonKind::Ghost on:click=move |_| { set_open.set(false); set_picked.set(Vec::new()); }>"Fermer"</Button>
+                </Cluster>
+                {move || mark.value().get().and_then(Result::ok).map(|n| view! {
+                    <p class="ui-meta">{format!("{n} présence(s) enregistrée(s).")}</p>
+                })}
+            </Show>
+        </Stack>
+    }
+}
+
 /// The tools for one event.
 #[component]
 fn EventPanel(
@@ -393,6 +497,7 @@ fn EventPanel(
             })}
             {move || error.get().map(|message| view! { <ErrorText message /> })}
             <QrPanel event_id=event.id.clone() cancelled />
+            <RollCall event_id=event.id.clone() cancelled on_changed />
             <Attendees event_id=event.id count=event.attendee_count />
         </Panel>
     }

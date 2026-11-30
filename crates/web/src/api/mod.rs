@@ -850,6 +850,21 @@ pub struct EventAttendee {
     pub xp_rewarded: i32,
 }
 
+/// One member on an event's roll call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollEntry {
+    /// Opaque key sent back when ticking them; never shown.
+    pub key: String,
+    /// Name to show.
+    pub name: String,
+    /// Discord username.
+    pub username: String,
+    /// Already present.
+    pub present: bool,
+    /// Marked by hand rather than scanned.
+    pub manual: bool,
+}
+
 /// A freshly minted QR code for an event.
 ///
 /// Carries the rendered SVG rather than the raw token, because the point

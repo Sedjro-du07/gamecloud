@@ -273,6 +273,23 @@ fn kind_label(kind: &str) -> &'static str {
     }
 }
 
+/// The attendance type a calendar event's QR code records.
+///
+/// The calendar has its own kinds (`KINDS`), but `qr_tokens` and
+/// `attendance` only accept the attendance types, by CHECK constraint.
+/// Passing the calendar kind straight through made every code for a
+/// workshop, jam, meeting or showcase fail to save — the QR never
+/// appeared. A jam maps to `GameJam` because the jam badges count
+/// attendance of that type.
+pub fn attendance_type(kind: &str) -> &'static str {
+    match kind {
+        "Jam" => "GameJam",
+        "Meeting" => "StandUp",
+        "Deadline" | "Showcase" => "Special",
+        _ => "Session",
+    }
+}
+
 /// Change an event that is already on the calendar.
 ///
 /// # Errors
@@ -448,6 +465,16 @@ pub async fn upcoming_for_track(pool: &PgPool, track: &str, limit: i64) -> WebRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_calendar_kind_has_an_attendance_type_the_schema_accepts() {
+        // The CHECK on qr_tokens and attendance (migration 0005).
+        let accepted = ["Session", "OfficeHours", "StandUp", "GameJam", "Special"];
+        for kind in KINDS {
+            assert!(accepted.contains(&attendance_type(kind)), "{kind}");
+        }
+        assert_eq!(attendance_type("Jam"), "GameJam");
+    }
 
     fn sample() -> NewEvent {
         let now = chrono::Utc::now();

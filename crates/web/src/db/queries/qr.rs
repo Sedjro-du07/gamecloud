@@ -271,6 +271,115 @@ pub async fn claim_qr_token(
     })
 }
 
+/// One line of an event's roll call: a member, and whether they are
+/// already marked present.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RollRow {
+    /// Member id.
+    pub user_id: Uuid,
+    /// Display name.
+    pub display_name: String,
+    /// Discord username, to tell two similar names apart.
+    pub username: String,
+    /// Already present, by scan or by hand.
+    pub present: bool,
+    /// Marked by hand rather than scanned.
+    pub manual: bool,
+}
+
+/// Every member, with whether they attended this event.
+///
+/// # Errors
+/// Propagates database errors.
+pub async fn roll_call(pool: &PgPool, event_id: Uuid) -> WebResult<Vec<RollRow>> {
+    Ok(sqlx::query_as::<_, RollRow>(
+        r"
+        SELECT u.id AS user_id,
+               member_display_name(u.current_title, u.discord_global_name,
+                                   u.discord_username, u.discord_id) AS display_name,
+               u.discord_username AS username,
+               a.user_id IS NOT NULL AS present,
+               COALESCE(a.marked_by IS NOT NULL, FALSE) AS manual
+          FROM users u
+          LEFT JOIN attendance a ON a.user_id = u.id AND a.event_id = $1
+         WHERE u.candidate = FALSE
+         ORDER BY lower(u.discord_username)
+        ",
+    )
+    .bind(event_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The event a roll call is for.
+pub struct RollEvent<'a> {
+    /// Event id.
+    pub id: Uuid,
+    /// Its title, recorded on the attendance.
+    pub title: &'a str,
+    /// Attendance type (see `events::attendance_type`).
+    pub attendance_type: &'a str,
+    /// XP for being there.
+    pub xp: i32,
+    /// When it started: the attendance is dated then, so it counts in
+    /// the right month for the involvement level.
+    pub starts_at: DateTime<Utc>,
+}
+
+/// Mark members present by hand, exactly as if they had scanned: the
+/// same attendance row, the same XP through the shared engine (quests,
+/// streaks, badges), the same announcement. Members already present are
+/// skipped, as are accounts that are not members.
+///
+/// # Errors
+/// Propagates database errors; nothing is recorded if one fails.
+pub async fn mark_present(
+    pool: &PgPool,
+    channels: DiscordChannels,
+    event: &RollEvent<'_>,
+    members: &[Uuid],
+    marked_by: Uuid,
+) -> WebResult<u32> {
+    let mut tx = pool.begin().await?;
+    let mut marked = 0u32;
+    for &user_id in members {
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            r"
+            INSERT INTO attendance (user_id, event_name, event_type, xp_rewarded,
+                                    event_id, scanned_at, marked_by)
+            SELECT u.id, $2, $3, $4, $5, $6, $7
+              FROM users u
+             WHERE u.id = $1 AND u.candidate = FALSE
+            ON CONFLICT (user_id, event_id) WHERE event_id IS NOT NULL DO NOTHING
+            RETURNING id
+            ",
+        )
+        .bind(user_id)
+        .bind(event.title)
+        .bind(event.attendance_type)
+        .bind(event.xp)
+        .bind(event.id)
+        .bind(event.starts_at)
+        .bind(marked_by)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if inserted.is_none() {
+            continue;
+        }
+        let outcome = xp::grant_in_tx(
+            &mut tx,
+            channels,
+            &XpGrant::new(user_id, event.xp, XpSource::Qr)
+                .describe(&format!("Présence : {}", event.title)),
+        )
+        .await?;
+        announce_attendance(&mut tx, channels, user_id, event.title, outcome.awarded).await?;
+        marked += 1;
+    }
+    tx.commit().await?;
+    Ok(marked)
+}
+
 /// An event's attendance sheet.
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct AttendanceRow {
