@@ -651,6 +651,38 @@ pub async fn join_track(
     }
 }
 
+/// Leave a track. Its track XP is kept and comes back on rejoining.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller is not signed in, is not in
+/// the track, or leads it.
+#[server(LeaveTrack, "/_fn")]
+pub async fn leave_track(track: String) -> Result<(), ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        use crate::db::queries::tracks::{self, LeaveOutcome};
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let user_id =
+            ctx::current_user_id(&state).await.ok_or_else(|| ServerFnError::new("Connecte-toi d'abord."))?;
+        return match tracks::leave(state.pool(), user_id, &track)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?
+        {
+            LeaveOutcome::Left => Ok(()),
+            LeaveOutcome::NotMember => Err(ServerFnError::new("Tu ne fais pas partie de cette track.")),
+            LeaveOutcome::LeadsTrack => Err(ServerFnError::new(
+                "Tu diriges cette track : demande d'abord au Bureau de te remplacer.",
+            )),
+        };
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = track;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Projects
 // ---------------------------------------------------------------------------

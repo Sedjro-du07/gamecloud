@@ -211,29 +211,56 @@ pub async fn join(
     Ok(view)
 }
 
+/// What happened when a member asked to leave a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveOutcome {
+    /// The member is out of the track.
+    Left,
+    /// They were not in it.
+    NotMember,
+    /// They lead it (Lead or Co-lead): the Bureau must replace them first,
+    /// or the track would be left without anybody in charge.
+    LeadsTrack,
+}
+
 /// Leave a track. The accumulated track XP is kept so rejoining does
 /// not reset progress; only the membership row's activity is cleared.
 ///
 /// # Errors
-/// Propagates database errors.
-pub async fn leave(pool: &PgPool, user_id: Uuid, track_name: &str) -> WebResult<()> {
+/// `UnknownTrack`, or a database error.
+pub async fn leave(pool: &PgPool, user_id: Uuid, track_name: &str) -> WebResult<LeaveOutcome> {
     let Some(track) = Track::parse(track_name) else {
         return Err(WebError::Domain(DomainError::UnknownTrack(
             track_name.to_string(),
         )));
     };
+    let role: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT track_role FROM track_memberships \
+          WHERE user_id = $1 AND track = $2 AND left_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(track.as_str())
+    .fetch_optional(pool)
+    .await?;
+    let Some(role) = role else {
+        return Ok(LeaveOutcome::NotMember);
+    };
+    if matches!(role.as_deref(), Some("Lead" | "CoLead")) {
+        return Ok(LeaveOutcome::LeadsTrack);
+    }
     // Soft leave: the row carries `track_xp`, so deleting it would
     // destroy the progress earned in this discipline. Rejoining clears
     // `left_at` and the standing comes back.
     sqlx::query(
-        "UPDATE track_memberships SET left_at = NOW() WHERE user_id = $1 AND track = $2",
+        "UPDATE track_memberships SET left_at = NOW() \
+          WHERE user_id = $1 AND track = $2 AND left_at IS NULL",
     )
-        .bind(user_id)
-        .bind(track.as_str())
-        .execute(pool)
-        .await?;
+    .bind(user_id)
+    .bind(track.as_str())
+    .execute(pool)
+    .await?;
     notifications::request_role_sync(pool).await?;
-    Ok(())
+    Ok(LeaveOutcome::Left)
 }
 
 /// Appoint a member to a track role (`CoLead` or `Lead`). These are the

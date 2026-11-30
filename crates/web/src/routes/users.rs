@@ -215,8 +215,11 @@ async fn leave_track(
     user: CurrentUser,
     Path(track): Path<String>,
 ) -> WebResult<Json<serde_json::Value>> {
-    tracks::leave(state.pool(), user.id, &track).await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    match tracks::leave(state.pool(), user.id, &track).await? {
+        tracks::LeaveOutcome::Left => Ok(Json(serde_json::json!({ "ok": true }))),
+        tracks::LeaveOutcome::NotMember => Err(WebError::NotFound),
+        tracks::LeaveOutcome::LeadsTrack => Err(WebError::Conflict("track leads cannot leave their track")),
+    }
 }
 
 /// The 8 tracks with their specializations — what the onboarding
