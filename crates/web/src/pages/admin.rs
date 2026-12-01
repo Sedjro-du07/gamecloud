@@ -15,7 +15,7 @@ use crate::{
     },
     api::DirectoryEntry,
     server_fns::{
-        appoint_bureau, appoint_track_role, get_audit, get_directory, get_github_roster, get_me, grant_xp,
+        appoint_bureau, appoint_track_role, get_audit, get_directory, get_github_roster, get_me, grant_xp, resync_github,
         open_quest,
     },
 };
@@ -404,9 +404,29 @@ fn AuditPanel() -> impl IntoView {
 #[component]
 fn GithubPanel() -> impl IntoView {
     let roster = Resource::new(|| (), |()| async { get_github_roster().await });
+    let resync = Action::new(|()| async { resync_github().await });
+    Effect::new(move |_| {
+        if resync.value().get().is_some() {
+            roster.refetch();
+        }
+    });
     view! {
         <Section title="Comptes GitHub"
             lead="Un membre lie son compte sur son profil ; il reçoit alors une invitation dans l'organisation, qu'il doit accepter pour accéder aux dépôts de ses projets.">
+            <FormActions>
+                <Button icon=IconName::Lightning disabled=Signal::derive(move || resync.pending().get())
+                    on:click=move |_| { resync.dispatch(()); }>
+                    {move || if resync.pending().get() { "Envoi…" } else { "Renvoyer les invitations" }}
+                </Button>
+            </FormActions>
+            {move || resync.value().get().map(|r| match r {
+                Ok(n) => view! { <Notice kind=NoticeKind::Success>{format!("{n} invitation(s) renvoyée(s), et les accès aux dépôts remis à jour.")}</Notice> }.into_any(),
+                Err(e) => {
+                    let e = e.to_string();
+                    let m = e.split_once("server function: ").map_or(e.clone(), |(_, m)| m.to_string());
+                    view! { <Notice kind=NoticeKind::Error>{m}</Notice> }.into_any()
+                }
+            })}
             <Suspense fallback=|| view! { <RowsSkeleton rows=4 /> }>
                 {move || roster.get().map(|result| match result {
                     Err(e) => view! {

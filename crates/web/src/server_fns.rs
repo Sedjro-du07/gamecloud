@@ -1382,6 +1382,59 @@ pub async fn get_github_roster() -> Result<Vec<crate::api::GithubRosterEntry>, S
     }
 }
 
+/// Send again every member's GitHub invitation and repository access —
+/// after the token was replaced, or for those who let theirs expire.
+/// Bureau only.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller lacks the Bureau panel.
+#[server(ResyncGithub, "/_fn")]
+pub async fn resync_github() -> Result<u32, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        use gamecloud_shared::roles::Action;
+
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let user_id = ctx::current_user_id(&state)
+            .await
+            .ok_or_else(|| ServerFnError::new("not signed in"))?;
+        let authority = crate::db::queries::users::load_authority(state.pool(), user_id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        if !authority.can(Action::AccessAdminPanel) {
+            return Err(ServerFnError::new("réservé au Bureau"));
+        }
+        let Some(github) = state.github() else {
+            return Err(ServerFnError::new("GitHub n'est pas configuré sur la plateforme."));
+        };
+        // Already in the organisation: nothing to send again.
+        let (members, _) = github
+            .org_people()
+            .await
+            .map_err(|_| ServerFnError::new("GitHub refuse le jeton de la plateforme : il faut le remplacer."))?;
+        let rows: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+            "SELECT id, github_username FROM users WHERE github_username IS NOT NULL AND NOT candidate",
+        )
+        .fetch_all(state.pool())
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        let mut sent = 0;
+        for (id, login) in rows {
+            let in_org = members.contains(&login.to_lowercase());
+            crate::services::github::sync_member(&state, id, !in_org);
+            if !in_org {
+                sent += 1;
+            }
+        }
+        return Ok(sent);
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        Ok(0)
+    }
+}
+
 /// Grant or revoke XP by hand. Bureau only.
 ///
 /// # Errors
