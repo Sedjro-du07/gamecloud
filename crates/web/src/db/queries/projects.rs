@@ -54,12 +54,6 @@ pub struct ProjectSummary {
     pub short_description: Option<String>,
     /// Primary track.
     pub primary_track: String,
-    /// Other tracks the project concerns, beside the primary one.
-    #[serde(default)]
-    pub other_tracks: Vec<String>,
-    /// Open to every member, whatever their tracks.
-    #[serde(default)]
-    pub open_to_all: bool,
     /// Lifecycle status.
     pub status: String,
     /// Cosmetic tier.
