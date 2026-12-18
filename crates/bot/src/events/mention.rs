@@ -230,7 +230,7 @@ async fn quests_embed(state: &BotState) -> CreateEmbed {
         .map(|(title, xp, ends)| {
             format!(
                 "• **{title}** — {xp} XP, jusqu'au {}",
-                ends.format("%d/%m")
+                gamecloud_shared::clock::local(*ends).format("%d/%m")
             )
         })
         .collect::<Vec<_>>()
@@ -268,7 +268,7 @@ async fn agenda_embed(state: &BotState) -> CreateEmbed {
     let body = rows
         .iter()
         .map(|(title, at, place, track)| {
-            let mut line = format!("• **{title}** — {}", at.format("%d/%m à %H:%M"));
+            let mut line = format!("• **{title}** — {}", gamecloud_shared::clock::local(*at).format("%d/%m à %H:%M"));
             if let Some(t) = track {
                 line.push_str(&format!(" · {t}"));
             }

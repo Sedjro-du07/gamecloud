@@ -257,11 +257,10 @@ pub async fn create(pool: &PgPool, channels: DiscordChannels, new: &NewJam, by: 
     Ok(id)
 }
 
-/// A moment as the page shows it. Like the calendar, the time the
-/// organiser typed is the time everybody reads: no zone conversion.
+/// A moment as the page shows it: the time in Benin, as the organiser typed it.
 #[must_use]
 pub fn local_stamp(at: DateTime<Utc>) -> String {
-    at.format("%d/%m/%Y à %H:%M").to_string()
+    gamecloud_shared::clock::local(at).format("%d/%m/%Y à %H:%M").to_string()
 }
 
 /// Delete a jam that has not started. Returns the stored files to remove.
@@ -891,6 +890,6 @@ mod tests {
     #[test]
     fn times_show_as_typed() {
         let at = DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z").unwrap().with_timezone(&Utc);
-        assert_eq!(local_stamp(at), "01/12/2026 à 09:00");
+        assert_eq!(local_stamp(at), "01/12/2026 à 10:00");
     }
 }

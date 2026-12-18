@@ -36,7 +36,7 @@ pub async fn xp(
 
     let mut body = String::new();
     for (amount, source, track, desc, at) in rows {
-        let date = at.format("%d/%m %H:%M");
+        let date = gamecloud_shared::clock::local(at).format("%d/%m %H:%M");
         let track_label = track.map_or(String::new(), |t| format!(" [{t}]"));
         let desc_label = desc.map_or(String::new(), |d| format!(" — {d}"));
         body.push_str(&format!(

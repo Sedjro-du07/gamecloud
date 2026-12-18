@@ -1,5 +1,15 @@
 # Changelog
 
+## Décembre 2026 — la plateforme est à l'heure du Bénin
+
+- Les heures saisies (séances, jams) étaient enregistrées comme de l'UTC :
+  une jam à 20 h s'ouvrait à 21 h, et une séance n'était « commencée »
+  qu'une heure trop tard. Elles sont maintenant lues et affichées à l'heure
+  du Bénin (UTC+1), sur la plateforme, dans les annonces et par le bot
+  (`gamecloud_shared::clock`).
+- Migration 0035 : les séances et les jams déjà enregistrées reculent d'une
+  heure en base, et gardent donc l'heure affichée.
+
 ## Novembre 2026 — l'XP de Kumo et celle de la plateforme restent synchronisées
 
 - **Dans les deux sens, au taux de 5 XP Kumo pour 1 XP plateforme**

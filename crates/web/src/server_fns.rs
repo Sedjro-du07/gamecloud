@@ -98,7 +98,7 @@ mod ctx {
 
     /// Format a timestamp the way the UI shows it.
     pub fn stamp(at: chrono::DateTime<chrono::Utc>) -> String {
-        at.format("%d/%m/%Y %H:%M").to_string()
+        gamecloud_shared::clock::local(at).format("%d/%m/%Y %H:%M").to_string()
     }
 
     /// Whether an account is a registered member: it exists and its
@@ -155,7 +155,7 @@ mod ctx {
 
     /// Format a date only.
     pub fn day(at: chrono::DateTime<chrono::Utc>) -> String {
-        at.format("%d/%m/%Y").to_string()
+        gamecloud_shared::clock::local(at).format("%d/%m/%Y").to_string()
     }
 
     /// Human-readable time remaining until `deadline`.
@@ -2923,20 +2923,21 @@ fn present_event(
     use gamecloud_shared::roles::{Action, Track};
 
     let track = row.track.as_deref().and_then(Track::parse);
-    let same_day = row.starts_at.date_naive() == row.ends_at.date_naive();
+    let (starts, ends) = (gamecloud_shared::clock::local(row.starts_at), gamecloud_shared::clock::local(row.ends_at));
+    let same_day = starts.date_naive() == ends.date_naive();
     let time_label = if row.ends_at == row.starts_at {
-        row.starts_at.format("%H:%M").to_string()
+        starts.format("%H:%M").to_string()
     } else if same_day {
         format!(
             "{} – {}",
-            row.starts_at.format("%H:%M"),
-            row.ends_at.format("%H:%M")
+            starts.format("%H:%M"),
+            ends.format("%H:%M")
         )
     } else {
         format!(
             "{} → {}",
-            row.starts_at.format("%d/%m %H:%M"),
-            row.ends_at.format("%d/%m %H:%M")
+            starts.format("%d/%m %H:%M"),
+            ends.format("%d/%m %H:%M")
         )
     };
 
@@ -2954,7 +2955,7 @@ fn present_event(
             _ => "Association".to_string(),
         },
         audience: row.audience.clone(),
-        day: row.starts_at.format("%Y-%m-%d").to_string(),
+        day: starts.format("%Y-%m-%d").to_string(),
         time_label,
         when_label: ctx::stamp(row.starts_at),
         location: row.location.clone(),
@@ -2978,7 +2979,8 @@ fn month_window(
     chrono::DateTime<chrono::Utc>,
     chrono::DateTime<chrono::Utc>,
 )> {
-    use chrono::{Datelike, NaiveDate, TimeZone};
+    use chrono::{Datelike, NaiveDate};
+    use gamecloud_shared::clock::from_local;
 
     let (year, rest) = month.split_once('-')?;
     let year: i32 = year.parse().ok()?;
@@ -2993,8 +2995,8 @@ fn month_window(
     };
     let _ = first.day();
     Some((
-        chrono::Utc.from_utc_datetime(&first.and_hms_opt(0, 0, 0)?),
-        chrono::Utc.from_utc_datetime(&next.and_hms_opt(0, 0, 0)?),
+        from_local(first.and_hms_opt(0, 0, 0)?),
+        from_local(next.and_hms_opt(0, 0, 0)?),
     ))
 }
 
@@ -3235,18 +3237,15 @@ pub async fn save_event(draft: EventDraft) -> Result<String, ServerFnError> {
 /// Read a `datetime-local` value into an instant.
 ///
 /// The browser sends `2026-09-16T14:00` with no zone. The association is
-/// one campus in one timezone, so reading it as UTC keeps the number the
-/// organiser typed the number everyone sees — converting through a
-/// guessed local zone would shift every event by an hour twice a year.
+/// one campus in one timezone, so it is read as the time in Benin, and
+/// shown back the same way (see `gamecloud_shared::clock`).
 #[cfg(feature = "ssr")]
 fn parse_local(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, ServerFnError> {
-    use chrono::TimeZone;
-
     let raw = raw.trim();
     let naive = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M")
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S"))
         .map_err(|_| ServerFnError::new(format!("date illisible : {raw}")))?;
-    Ok(chrono::Utc.from_utc_datetime(&naive))
+    Ok(gamecloud_shared::clock::from_local(naive))
 }
 
 /// Call an event off, or put it back on.

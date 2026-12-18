@@ -229,7 +229,7 @@ pub async fn create(
             &quest.title,
             &describe_condition(&quest.condition_type, quest.condition_value),
             quest.xp_reward,
-            &quest.ends_at.format("%d/%m/%Y").to_string(),
+            &gamecloud_shared::clock::local(quest.ends_at).format("%d/%m/%Y").to_string(),
         ),
     )
     .await?;

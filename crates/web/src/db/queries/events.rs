@@ -228,7 +228,7 @@ pub async fn create(
     // Announced in the same transaction as the insert: an event that
     // exists but was never announced is an event nobody attends, and
     // the outbox is what makes the pair atomic.
-    let when = new.starts_at.format("%d/%m/%Y à %H:%M").to_string();
+    let when = gamecloud_shared::clock::local(new.starts_at).format("%d/%m/%Y à %H:%M").to_string();
     let place = new
         .location
         .as_deref()
@@ -352,7 +352,7 @@ pub async fn set_cancelled(
     // event back on is a correction, and announcing it would train
     // everyone to ignore the channel.
     if cancelled {
-        let when = row.starts_at.format("%d/%m/%Y à %H:%M").to_string();
+        let when = gamecloud_shared::clock::local(row.starts_at).format("%d/%m/%Y à %H:%M").to_string();
         let announcement = if row.audience == "Bureau" {
             Announcement::bureau_meeting_cancelled(&row.title, &when)
         } else {
