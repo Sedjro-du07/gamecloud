@@ -16,8 +16,9 @@ use crate::{
         NoticeKind, Page, PageHeader, Panel, Pattern, RowText, RowValue, RowsSkeleton, Section,
         SignInState, StepState, Tag, TagKind,
     },
+    pages::admin::{Directory, MemberSuggestions, MEMBERS_LIST},
     server_fns::{
-        add_jam_member, create_jam, create_jam_team, delete_jam, get_jam, get_jams, leave_jam_team,
+        add_jam_member, create_jam, create_jam_team, delete_jam, delete_jam_support, enrol_in_jam, get_directory, get_jam, get_jams, leave_jam_team,
         publish_jam, vote_jam,
     },
 };
@@ -102,13 +103,15 @@ fn JamCardView(jam: JamCard) -> impl IntoView {
         || format!("Thème dévoilé le {}.", jam.starts),
         |t| format!("Thème : {t}"),
     );
+    let dates = format!("Rendus jusqu'au {}. Vote jusqu'au {}.", jam.ends, jam.voting_ends);
     let kicker = match &jam.time_left {
         Some(left) => format!("{}, {left}", jam.phase_label),
         None => jam.phase_label.clone(),
     };
     view! {
         <Card kicker title=jam.title.clone() icon=IconName::GameController href=format!("/jams/{}", jam.id) meta>
-            {body}
+            <RowText text=body />
+            <RowText text=dates />
         </Card>
     }
 }
@@ -210,8 +213,13 @@ pub fn JamPage() -> impl IntoView {
     let refresh = Callback::new(move |()| jam.refetch());
     view! {
         <Page pattern=Pattern::Detail>
-            {move || query.read().get("ok").map(|_| view! {
-                <Notice kind=NoticeKind::Success>"Jeu rendu. Tu peux le remplacer jusqu'à la fin des rendus."</Notice>
+            {move || query.read().get("ok").map(|what| {
+                let message = if what == "support" {
+                    "Support en ligne."
+                } else {
+                    "Jeu rendu. Tu peux le remplacer jusqu'à la fin des rendus."
+                };
+                view! { <Notice kind=NoticeKind::Success>{message}</Notice> }
             })}
             {move || query.read().get("erreur").map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
             <Suspense fallback=|| view! { <RowsSkeleton rows=5 /> }>
@@ -279,7 +287,11 @@ fn JamBody(jam: JamView, on_changed: Callback<()>) -> impl IntoView {
             <Notice>{format!("Le thème sera dévoilé le {}, au début de la jam.", jam.card.starts)}</Notice>
         }.into_any(),
     };
-    let lead = jam.description.clone().unwrap_or_else(|| "Une game jam de l'association.".into());
+    let about = jam.description.clone().map(|d| view! { <Section title="À propos"><p class="ui-body ui-pre">{d}</p></Section> });
+    let support = (jam.support.is_some() || jam.can_organise).then(|| view! {
+        <Support jam_id=jam.card.id.clone() file=jam.support.clone() can_organise=jam.can_organise
+            before_start=phase == "Registration" on_changed />
+    });
     let my_team = jam.teams.iter().find(|t| t.mine).cloned();
     let teams_open = matches!(phase.as_str(), "Registration" | "Running");
     let voting = phase == "Voting";
@@ -308,17 +320,18 @@ fn JamBody(jam: JamView, on_changed: Callback<()>) -> impl IntoView {
                 teams_open submissions_open on_changed />
         }
     });
+    let enrol = (jam.can_organise && teams_open).then(|| view! { <Enrol jam_id=jam.card.id.clone() on_changed /> });
     let team_count = format!("{} équipes", jam.teams.len());
     let teams = if jam.teams.is_empty() {
         view! { <EmptyState icon=IconName::Users title="Aucune équipe pour l'instant" body="Crée la tienne : seul ou à plusieurs." /> }.into_any()
     } else {
-        let rows = jam.teams.iter().map(|t| view! { <TeamRow team=t.clone() /> }).collect_view();
+        let rows = jam.teams.iter().map(|t| view! { <TeamRow team=t.clone() phase=phase.clone() /> }).collect_view();
         view! { <DenseList label="Équipes">{rows}</DenseList> }.into_any()
     };
     let journey = phase_journey(&phase);
 
     view! {
-        <PageHeader title lead>{actions}</PageHeader>
+        <PageHeader title lead="Une game jam de l'association.">{actions}</PageHeader>
         {move || error.get().map(|message| view! { <ErrorText message /> })}
         <Journey label="Où en est la jam" steps=journey />
         {theme}
@@ -328,6 +341,8 @@ fn JamBody(jam: JamView, on_changed: Callback<()>) -> impl IntoView {
             <Fact label="Fin du vote" value=voting_ends />
         </Facts>
         {results}
+        {about}
+        {support}
         <Section title="Catégories et récompenses" lead=categories_lead>
             <DenseList label="Catégories">{categories}</DenseList>
         </Section>
@@ -335,6 +350,113 @@ fn JamBody(jam: JamView, on_changed: Callback<()>) -> impl IntoView {
         {mine}
         {vote}
         <Section title="Équipes" meta=team_count>{teams}</Section>
+        {enrol}
+    }
+}
+
+/// The Bureau registers a member who asked for it.
+#[component]
+#[allow(clippy::needless_pass_by_value)] // Leptos prop convention
+fn Enrol(jam_id: String, on_changed: Callback<()>) -> impl IntoView {
+    let id = StoredValue::new(jam_id);
+    let directory: Directory = Resource::new(|| (), |()| async { get_directory().await });
+    let (member, set_member) = signal(String::new());
+    let (team, set_team) = signal(String::new());
+    let enrol = Action::new(move |(m, t): &(String, String)| {
+        let (m, t) = (m.clone(), t.clone());
+        async move { enrol_in_jam(id.get_value(), m, t).await }
+    });
+    view! {
+        <Section title="Inscrire un membre" lead="Pour quelqu'un qui te l'a demandé. La personne peut quitter son équipe ensuite.">
+            <MemberSuggestions directory />
+            {move || enrol.value().get().map(|r| match r {
+                Ok(done) => view! {
+                    <Notice kind=NoticeKind::Success>{done}</Notice>
+                    <Cluster>
+                        <Button icon=IconName::Users on:click=move |_| on_changed.run(())>"Actualiser les équipes"</Button>
+                    </Cluster>
+                }.into_any(),
+                Err(e) => view! { <ErrorText message=e.to_string() /> }.into_any(),
+            })}
+            <Form on:submit=move |ev| { ev.prevent_default(); enrol.dispatch((member.get_untracked(), team.get_untracked())); set_team.set(String::new()); }>
+                <Field id="inscrire-membre" label="Membre (pseudo Discord)">
+                    <input id="inscrire-membre" class="ui-control" type="text" required=true list=MEMBERS_LIST autocomplete="off"
+                        prop:value=move || member.get() on:input=move |ev| set_member.set(event_target_value(&ev)) />
+                </Field>
+                <Field id="inscrire-equipe" label="Nom d'équipe (optionnel)" hint="Son pseudo par défaut.">
+                    <input id="inscrire-equipe" class="ui-control" type="text" maxlength="60" aria-describedby="inscrire-equipe-hint"
+                        prop:value=move || team.get() on:input=move |ev| set_team.set(event_target_value(&ev)) />
+                </Field>
+                <FormActions>
+                    <Button kind=ButtonKind::Primary button_type="submit" icon=IconName::Plus disabled=Signal::derive(move || enrol.pending().get())>
+                        {move || if enrol.pending().get() { "Inscription…" } else { "Inscrire" }}
+                    </Button>
+                </FormActions>
+            </Form>
+        </Section>
+    }
+}
+
+/// The slides the jam is presented with: the download, and for the Bureau
+/// the form that adds, replaces or removes them.
+#[component]
+#[allow(clippy::needless_pass_by_value)] // Leptos prop convention
+fn Support(
+    jam_id: String,
+    file: Option<String>,
+    can_organise: bool,
+    before_start: bool,
+    on_changed: Callback<()>,
+) -> impl IntoView {
+    let url = format!("/api/jams/{jam_id}/support");
+    let id = StoredValue::new(jam_id);
+    let (error, set_error) = signal(Option::<String>::None);
+    let (sending, set_sending) = signal(false);
+    let remove = Action::new(move |(): &()| async move { delete_jam_support(id.get_value()).await });
+    Effect::new(move |_| {
+        if let Some(r) = remove.value().get() {
+            match r {
+                Ok(()) => on_changed.run(()),
+                Err(e) => set_error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let has_file = file.is_some();
+    let submit_to = url.clone();
+    let download = file.map(|f| view! {
+        <Cluster>
+            <ButtonLink href=url external=true icon=IconName::DownloadSimple>{format!("Télécharger : {f}")}</ButtonLink>
+            {can_organise.then(|| view! {
+                <Button kind=ButtonKind::Ghost icon=IconName::Trash disabled=Signal::derive(move || remove.pending().get())
+                    on:click=move |_| { remove.dispatch(()); }>"Retirer le support"</Button>
+            })}
+        </Cluster>
+    });
+    let hint = if before_start {
+        "PowerPoint, ODP ou PDF. Seul le Bureau le voit avant le début de la jam."
+    } else {
+        "PowerPoint, ODP ou PDF. Tous les membres peuvent le télécharger."
+    };
+    let form = can_organise.then(|| view! {
+        <Form attr:method="post" attr:action=submit_to attr:enctype="multipart/form-data"
+            on:submit=move |_| set_sending.set(true)>
+            <Field id="support-fichier" label=if has_file { "Remplacer le support" } else { "Ajouter un support" } wide=true hint=hint>
+                <input id="support-fichier" class="ui-control" type="file" name="file" required=true
+                    accept=".pptx,.ppt,.odp,.pdf" aria-describedby="support-fichier-hint" />
+            </Field>
+            <FormActions>
+                <Button button_type="submit" icon=IconName::UploadSimple disabled=Signal::derive(move || sending.get())>
+                    {move || if sending.get() { "Envoi en cours…" } else { "Envoyer le support" }}
+                </Button>
+            </FormActions>
+        </Form>
+    });
+    view! {
+        <Section title="Support de présentation">
+            {move || error.get().map(|message| view! { <ErrorText message /> })}
+            {download}
+            {form}
+        </Section>
     }
 }
 
@@ -352,11 +474,15 @@ fn web_sys_window() -> Option<leptos::web_sys::Window> {
 
 #[component]
 #[allow(clippy::needless_pass_by_value)] // Leptos prop convention
-fn TeamRow(team: JamTeamItem) -> impl IntoView {
+fn TeamRow(team: JamTeamItem, phase: String) -> impl IntoView {
     let meta = team.members.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ");
     let end = match &team.entry {
         Some(_) => view! { <Tag kind=TagKind::Accent icon=IconName::CheckCircle>"Jeu rendu"</Tag> }.into_any(),
-        None => view! { <Tag icon=IconName::Hourglass>"En création"</Tag> }.into_any(),
+        None => match phase.as_str() {
+            "Registration" => view! { <Tag icon=IconName::Users>"Inscrit"</Tag> }.into_any(),
+            "Running" => view! { <Tag icon=IconName::Hourglass>"En création"</Tag> }.into_any(),
+            _ => view! { <Tag>"Pas de jeu rendu"</Tag> }.into_any(),
+        },
     };
     let entry = team.entry.clone().map(|e| {
         let id = team.id.clone();

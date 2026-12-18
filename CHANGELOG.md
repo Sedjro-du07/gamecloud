@@ -1,5 +1,19 @@
 # Changelog
 
+## Décembre 2026 — la page d'une jam est plus claire
+
+- **Support de présentation** : le Bureau dépose un PowerPoint, un ODP ou un
+  PDF sur la page de la jam, le remplace ou le retire. Les membres le
+  téléchargent dès que la jam commence ; avant, seul le Bureau le voit, pour
+  ne pas dévoiler le thème (migration 0036).
+- **Inscrire un membre** : le Bureau inscrit quelqu'un qui le demande, même
+  s'il n'a jamais ouvert la plateforme. Il reçoit sa propre équipe, à son
+  pseudo par défaut ; l'inscription est notée dans le journal.
+- La présentation a sa section « À propos », avec ses retours à la ligne.
+- Une équipe sans jeu est « Inscrit » avant le début, « En création »
+  pendant la jam, puis « Pas de jeu rendu ».
+- La liste des jams affiche la fin des rendus et celle du vote.
+
 ## Décembre 2026 — la plateforme est à l'heure du Bénin
 
 - Les heures saisies (séances, jams) étaient enregistrées comme de l'UTC :

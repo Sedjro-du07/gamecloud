@@ -1215,6 +1215,8 @@ pub struct JamView {
     pub description: Option<String>,
     /// Rules.
     pub rules: Option<String>,
+    /// The slides' name and size, when the viewer may download them.
+    pub support: Option<String>,
     /// Largest team.
     pub max_team_size: i16,
     /// XP for everybody who hands in a game.

@@ -274,7 +274,8 @@ pub async fn delete(pool: &PgPool, id: Uuid, by: Uuid) -> WebResult<Vec<String>>
     }
     let mut tx = pool.begin().await?;
     let files: Vec<String> = sqlx::query_scalar(
-        "SELECT storage_name FROM jam_entries WHERE jam_id = $1 AND storage_name IS NOT NULL",
+        "SELECT storage_name FROM jam_entries WHERE jam_id = $1 AND storage_name IS NOT NULL \
+         UNION ALL SELECT storage_name FROM jam_supports WHERE jam_id = $1",
     )
     .bind(id)
     .fetch_all(&mut *tx)
@@ -427,6 +428,30 @@ pub async fn create_team(pool: &PgPool, jam_id: Uuid, name: &str, user_id: Uuid)
         .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+/// Register somebody else, at their request: the Bureau gives them a team
+/// of their own, named after them unless a name is given. Returns their
+/// username and the team's name.
+///
+/// # Errors
+/// `Validation` when teams are closed, the name is taken or the person is
+/// already in a team or not a member.
+pub async fn enrol(pool: &PgPool, jam_id: Uuid, target: Uuid, name: &str, by: Uuid) -> WebResult<(String, String)> {
+    let username: Option<String> = sqlx::query_scalar("SELECT discord_username FROM users WHERE id = $1")
+        .bind(target)
+        .fetch_one(pool)
+        .await?;
+    let username = username.unwrap_or_default();
+    if team_of(pool, jam_id, target).await?.is_some() {
+        return invalid("cette personne est déjà inscrite à cette jam");
+    }
+    let name = Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or(&username).to_string();
+    let team = create_team(pool, jam_id, &name, target).await?;
+    let mut tx = pool.begin().await?;
+    audit::record_in_tx(&mut tx, Some(by), "jam.member_enrolled", Some("jam_team"), Some(team), serde_json::json!({ "member": username, "team": name })).await?;
+    tx.commit().await?;
+    Ok((username, name))
 }
 
 /// Add a member to one's team.
@@ -617,6 +642,95 @@ pub async fn entry_file(pool: &PgPool, team_id: Uuid) -> WebResult<(String, Stri
         Some((Some(stored), Some(name), Some(size))) => Ok((stored, name, size)),
         _ => Err(WebError::NotFound),
     }
+}
+
+/// The slides a jam is presented with.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Support {
+    /// Original name.
+    pub filename: String,
+    /// Size.
+    pub size_bytes: i64,
+    /// SHA-256.
+    pub checksum: String,
+    /// Name it is stored under.
+    pub storage_name: String,
+}
+
+/// Whether a file can be a jam's support: slides or a PDF.
+#[must_use]
+pub fn is_support_file(filename: &str) -> bool {
+    std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["pptx", "ppt", "odp", "pdf"].iter().any(|ok| e.eq_ignore_ascii_case(ok)))
+}
+
+/// A jam's support, if the Bureau added one.
+///
+/// # Errors
+/// Propagates database errors.
+pub async fn support(pool: &PgPool, jam_id: Uuid) -> WebResult<Option<Support>> {
+    Ok(sqlx::query_as::<_, Support>(
+        "SELECT filename, size_bytes, checksum, storage_name FROM jam_supports WHERE jam_id = $1",
+    )
+    .bind(jam_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Add or replace a jam's support. Returns the stored file it replaced.
+///
+/// # Errors
+/// `NotFound` for an unknown jam; `Validation` for another kind of file.
+pub async fn set_support(pool: &PgPool, jam_id: Uuid, by: Uuid, new: &Support) -> WebResult<Option<String>> {
+    if !is_support_file(&new.filename) {
+        return invalid("le support doit être un fichier PowerPoint, ODP ou PDF");
+    }
+    find(pool, jam_id).await?;
+    let mut tx = pool.begin().await?;
+    // Locks the jam, so two uploads at once cannot both miss the file they replace.
+    sqlx::query("SELECT 1 FROM game_jams WHERE id = $1 FOR UPDATE").bind(jam_id).execute(&mut *tx).await?;
+    let previous: Option<String> = sqlx::query_scalar("SELECT storage_name FROM jam_supports WHERE jam_id = $1")
+        .bind(jam_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO jam_supports (jam_id, filename, size_bytes, checksum, storage_name, added_by)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (jam_id) DO UPDATE SET
+            filename = EXCLUDED.filename, size_bytes = EXCLUDED.size_bytes, checksum = EXCLUDED.checksum,
+            storage_name = EXCLUDED.storage_name, added_by = EXCLUDED.added_by, added_at = NOW()
+        "#,
+    )
+    .bind(jam_id)
+    .bind(&new.filename)
+    .bind(new.size_bytes)
+    .bind(&new.checksum)
+    .bind(&new.storage_name)
+    .bind(by)
+    .execute(&mut *tx)
+    .await?;
+    audit::record_in_tx(&mut tx, Some(by), "jam.support_set", Some("game_jam"), Some(jam_id), serde_json::json!({ "file": new.filename })).await?;
+    tx.commit().await?;
+    Ok(previous)
+}
+
+/// Remove a jam's support. Returns the stored file to delete.
+///
+/// # Errors
+/// `NotFound` when the jam has none.
+pub async fn remove_support(pool: &PgPool, jam_id: Uuid, by: Uuid) -> WebResult<String> {
+    let mut tx = pool.begin().await?;
+    let stored: String = sqlx::query_scalar("DELETE FROM jam_supports WHERE jam_id = $1 RETURNING storage_name")
+        .bind(jam_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(WebError::NotFound)?;
+    audit::record_in_tx(&mut tx, Some(by), "jam.support_removed", Some("game_jam"), Some(jam_id), serde_json::json!({})).await?;
+    tx.commit().await?;
+    Ok(stored)
 }
 
 /// Give a game a score in a category.
@@ -885,6 +999,14 @@ mod tests {
         let mut j = jam(now);
         j.categories.push(("meilleur JEU".into(), None, 100));
         assert!(validate(&j, now).is_err());
+    }
+
+    #[test]
+    fn a_support_is_slides_or_a_pdf() {
+        assert!(is_support_file("Winter Jam.pptx"));
+        assert!(is_support_file("JAM.PDF"));
+        assert!(!is_support_file("jeu.exe"));
+        assert!(!is_support_file("pptx"));
     }
 
     #[test]

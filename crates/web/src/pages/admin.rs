@@ -21,10 +21,10 @@ use crate::{
 };
 
 /// Everybody on the server, loaded once for the whole page.
-type Directory = Resource<Result<Vec<DirectoryEntry>, ServerFnError>>;
+pub(crate) type Directory = Resource<Result<Vec<DirectoryEntry>, ServerFnError>>;
 
 /// The id of the `<datalist>` both appointment forms suggest names from.
-const MEMBERS_LIST: &str = "membres-du-serveur";
+pub(crate) const MEMBERS_LIST: &str = "membres-du-serveur";
 
 /// Name suggestions for the appointment forms: every human on the
 /// Discord server, whether or not they have opened the platform.
@@ -34,7 +34,7 @@ const MEMBERS_LIST: &str = "membres-du-serveur";
 /// the field still accepts a name that is not in the list, which the
 /// server resolves against Discord itself.
 #[component]
-fn MemberSuggestions(directory: Directory) -> impl IntoView {
+pub(crate) fn MemberSuggestions(directory: Directory) -> impl IntoView {
     view! {
         <datalist id=MEMBERS_LIST>
             <Suspense fallback=|| ()>

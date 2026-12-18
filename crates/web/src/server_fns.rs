@@ -4363,6 +4363,15 @@ pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
         let mine = jams::team_of(pool, id, viewer).await.map_err(fail)?;
         let my_scores = jams::my_votes(pool, id, viewer).await.map_err(fail)?;
         let awards = jams::awards(pool, id).await.map_err(fail)?;
+        // Slides often give the theme away: before the start, the Bureau only.
+        let support = if can_organise || jam.phase(now).theme_revealed() {
+            jams::support(pool, id)
+                .await
+                .map_err(fail)?
+                .map(|s| format!("{} ({})", s.filename, crate::api::format_bytes(s.size_bytes)))
+        } else {
+            None
+        };
         let results = if jam.results_published_at.is_some() {
             categories
                 .iter()
@@ -4385,6 +4394,7 @@ pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
             card: present_jam_card(&jam, now),
             description: jam.description.clone(),
             rules: jam.rules.clone(),
+            support,
             max_team_size: jam.max_team_size,
             participation_xp: jam.participation_xp,
             categories: categories
@@ -4514,6 +4524,30 @@ pub async fn delete_jam(id: String) -> Result<(), ServerFnError> {
     }
 }
 
+/// Remove the slides of a jam. Bureau only.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller is not in the Bureau or there are none.
+#[server(DeleteJamSupport, "/_fn")]
+pub async fn delete_jam_support(id: String) -> Result<(), ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let by = require_bureau(&state).await?;
+        let stored = crate::db::queries::jams::remove_support(state.pool(), parse_id(&id)?, by)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        let _ = tokio::fs::remove_file(state.config().shares_dir.join("jams").join(stored)).await;
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = id;
+        Ok(())
+    }
+}
+
 /// Register a team for a jam, with the caller in it.
 ///
 /// # Errors
@@ -4534,6 +4568,33 @@ pub async fn create_jam_team(jam_id: String, name: String) -> Result<(), ServerF
     {
         let _ = (jam_id, name);
         Ok(())
+    }
+}
+
+/// Register a member for a jam in their name. Bureau only. Anybody on the
+/// Discord server can be, even if they never opened the platform.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller is not in the Bureau, teams are
+/// closed or the person cannot be registered.
+#[server(EnrolInJam, "/_fn")]
+pub async fn enrol_in_jam(jam_id: String, member: String, team: String) -> Result<String, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let by = require_bureau(&state).await?;
+        let jam_id = parse_id(&jam_id)?;
+        let target = ctx::resolve_member(&state, &member).await.map_err(ServerFnError::new)?;
+        let (username, team) = crate::db::queries::jams::enrol(state.pool(), jam_id, target, &team, by)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        return Ok(format!("Inscription faite : @{username}, équipe « {team} »."));
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = (jam_id, member, team);
+        Ok(String::new())
     }
 }
 
