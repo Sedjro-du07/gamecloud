@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use gamecloud_shared::{
-    jams::{winner, Phase, Vote},
+    jams::{crowns_champion, winner, Phase, Vote, MIN_RATED_GAMES},
     roles::SpecialBadge,
     xp::XpSource,
 };
@@ -544,6 +544,21 @@ pub struct NewEntry {
     pub file: Option<(String, i64, String, String)>,
 }
 
+/// Check that a member can hand in a game now. Returns their team.
+///
+/// # Errors
+/// `Validation` outside the jam or without a team.
+pub async fn may_submit(pool: &PgPool, jam_id: Uuid, by: Uuid) -> WebResult<Uuid> {
+    let jam = find(pool, jam_id).await?;
+    if !jam.phase(Utc::now()).submissions_open() {
+        return invalid("les rendus sont ouverts seulement pendant la jam");
+    }
+    match team_of(pool, jam_id, by).await? {
+        Some(team) => Ok(team),
+        None => invalid("rejoins ou crée une équipe pour rendre un jeu"),
+    }
+}
+
 /// Hand in (or replace) the team's game. Returns the stored file it
 /// replaced, if any.
 ///
@@ -551,13 +566,7 @@ pub struct NewEntry {
 /// `Validation` outside the jam, without a title, or with neither a link
 /// nor a file; when the caller is in no team.
 pub async fn submit(pool: &PgPool, jam_id: Uuid, by: Uuid, new: &NewEntry) -> WebResult<Option<String>> {
-    let jam = find(pool, jam_id).await?;
-    if !jam.phase(Utc::now()).submissions_open() {
-        return invalid("les rendus sont ouverts seulement pendant la jam");
-    }
-    let Some(team) = team_of(pool, jam_id, by).await? else {
-        return invalid("rejoins ou crée une équipe pour rendre un jeu");
-    };
+    let team = may_submit(pool, jam_id, by).await?;
     let title = new.title.trim();
     if title.is_empty() || title.chars().count() > 120 {
         return invalid("donne un titre à ton jeu (120 caractères maximum)");
@@ -807,16 +816,32 @@ pub async fn my_votes(pool: &PgPool, jam_id: Uuid, voter: Uuid) -> WebResult<Has
         .collect())
 }
 
-/// Every vote of a jam, by (category, team).
+/// Every vote of a jam that counts, by (category, team). Those of somebody
+/// who rated fewer than [`MIN_RATED_GAMES`] games are left out, unless they
+/// rated every game they could.
 ///
 /// # Errors
 /// Propagates database errors.
 pub async fn votes(pool: &PgPool, jam_id: Uuid) -> WebResult<HashMap<(Uuid, Uuid), Vec<Vote>>> {
     let rows: Vec<(Uuid, Uuid, bool, i16)> =
-        sqlx::query_as("SELECT category_id, team_id, jury, score FROM jam_votes WHERE jam_id = $1")
-            .bind(jam_id)
-            .fetch_all(pool)
-            .await?;
+        sqlx::query_as(
+            r#"
+            SELECT v.category_id, v.team_id, v.jury, v.score
+              FROM jam_votes v
+              JOIN (SELECT voter_id, COUNT(DISTINCT team_id) AS games
+                      FROM jam_votes WHERE jam_id = $1 GROUP BY voter_id) r USING (voter_id)
+             WHERE v.jam_id = $1
+               AND r.games >= LEAST($2, (
+                   SELECT COUNT(*) FROM jam_entries e
+                    WHERE e.jam_id = $1
+                      AND NOT EXISTS (SELECT 1 FROM jam_team_members m
+                                       WHERE m.team_id = e.team_id AND m.user_id = v.voter_id)))
+            "#,
+        )
+        .bind(jam_id)
+        .bind(i64::try_from(MIN_RATED_GAMES).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await?;
     let mut out: HashMap<(Uuid, Uuid), Vec<Vote>> = HashMap::new();
     for (c, t, jury, score) in rows {
         out.entry((c, t)).or_default().push(Vote { jury, score: u8::try_from(score).unwrap_or(0) });
@@ -912,6 +937,9 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
                     xp::grant_in_tx(&mut tx, channels, &grant).await?;
                 }
                 award_badge(&mut tx, *member, SpecialBadge::GameJamWinner, by).await?;
+                if crowns_champion(&cat.name, cat.reward.as_deref()) {
+                    award_badge(&mut tx, *member, SpecialBadge::GameJamChampion, by).await?;
+                }
             }
             let reward = cat.reward.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
             lines.push(format!("**{}**{reward} : {} ({})", cat.name, team.name, team.members.join(", ")));

@@ -757,6 +757,8 @@ pub enum SpecialBadge {
     ExternalMentor,
     /// Game Jam winner.
     GameJamWinner,
+    /// Best game of a Game Jam.
+    GameJamChampion,
     /// Game Jam participant.
     GameJamParticipant,
     /// Reported a confirmed bug on the platform.

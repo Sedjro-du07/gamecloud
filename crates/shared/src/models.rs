@@ -259,6 +259,7 @@ impl SpecialBadgeRecord {
             "Alumni" => Some(SpecialBadge::Alumni),
             "ExternalMentor" => Some(SpecialBadge::ExternalMentor),
             "GameJamWinner" => Some(SpecialBadge::GameJamWinner),
+            "GameJamChampion" => Some(SpecialBadge::GameJamChampion),
             "GameJamParticipant" => Some(SpecialBadge::GameJamParticipant),
             "BugHunter" => Some(SpecialBadge::BugHunter),
             "Contributor" => Some(SpecialBadge::Contributor),

@@ -75,13 +75,45 @@ async fn write(
         .await
         .map_err(|e| WebError::Internal(anyhow::anyhow!("upload flush: {e}")))?;
 
-    let digest = hasher.finalize();
-    let mut checksum = String::with_capacity(digest.len() * 2);
+    Ok(Written { size, checksum: hex(&hasher.finalize()) })
+}
+
+fn hex(digest: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut checksum, "{byte:02x}");
+        let _ = write!(&mut out, "{byte:02x}");
     }
-    Ok(Written { size, checksum })
+    out
+}
+
+/// The size and checksum of a file already on disk.
+///
+/// # Errors
+/// `Validation` when it is not there; `Internal` when the disk refuses.
+pub async fn measure(path: &Path) -> WebResult<Written> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| WebError::Validation("cet envoi n'existe plus, recommence".into()))?;
+    let mut hasher = Sha256::new();
+    let mut size: u64 = 0;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .await
+            .map_err(|e| WebError::Internal(anyhow::anyhow!("upload read: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        hasher.update(&buffer[..n]);
+    }
+    Ok(Written { size, checksum: hex(&hasher.finalize()) })
 }
 
 /// A filename safe to store and to put in a `Content-Disposition` header.

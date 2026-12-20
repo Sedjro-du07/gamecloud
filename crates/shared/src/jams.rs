@@ -75,6 +75,18 @@ impl Phase {
     }
 }
 
+/// Games a voter must rate for their votes to count, so that nobody decides
+/// a jam by scoring only their friends. Fewer when fewer can be rated.
+pub const MIN_RATED_GAMES: usize = 3;
+
+/// The category that makes a champion: "Meilleur jeu", or any whose reward
+/// promises the badge.
+#[must_use]
+pub fn crowns_champion(category: &str, reward: Option<&str>) -> bool {
+    category.trim().to_lowercase() == "meilleur jeu"
+        || reward.is_some_and(|r| r.to_lowercase().contains("champion de la jam"))
+}
+
 /// One vote: a score out of 5 given to one game in one category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vote {
@@ -164,6 +176,13 @@ mod tests {
         assert!(!Phase::Registration.theme_revealed());
         assert!(Phase::Running.submissions_open() && Phase::Running.teams_open());
         assert!(!Phase::Voting.teams_open());
+    }
+
+    #[test]
+    fn the_best_game_makes_a_champion() {
+        assert!(crowns_champion("Meilleur jeu", None));
+        assert!(crowns_champion("Grand prix", Some("Badge Champion de la Jam")));
+        assert!(!crowns_champion("Gameplay", Some("Badge Vainqueur de Jam")));
     }
 
     #[test]

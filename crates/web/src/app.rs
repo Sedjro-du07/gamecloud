@@ -53,6 +53,7 @@ pub fn Shell(
                 <meta charset="utf-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1" />
                 <HydrationScripts options />
+                <script src="/jam-upload.js?v=1" defer=true></script>
                 <MetaTags />
             </head>
             <body>

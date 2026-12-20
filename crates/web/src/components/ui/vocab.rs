@@ -156,6 +156,7 @@ pub fn badge_icon(id: &str) -> IconName {
         "Alumni" => IconName::GraduationCap,
         "ExternalMentor" => IconName::Handshake,
         "GameJamWinner" => IconName::Trophy,
+        "GameJamChampion" => IconName::Crown,
         "GameJamParticipant" => IconName::Hourglass,
         "BugHunter" => IconName::Crosshair,
         "Contributor" => IconName::GitCommit,

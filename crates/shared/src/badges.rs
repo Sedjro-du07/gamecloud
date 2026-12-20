@@ -33,6 +33,7 @@ impl SpecialBadge {
             SpecialBadge::Alumni => "Alumni",
             SpecialBadge::ExternalMentor => "ExternalMentor",
             SpecialBadge::GameJamWinner => "GameJamWinner",
+            SpecialBadge::GameJamChampion => "GameJamChampion",
             SpecialBadge::GameJamParticipant => "GameJamParticipant",
             SpecialBadge::BugHunter => "BugHunter",
             SpecialBadge::Contributor => "Contributor",
@@ -48,11 +49,12 @@ impl SpecialBadge {
     }
 
     /// Every badge, in display order.
-    pub const ALL: [SpecialBadge; 15] = [
+    pub const ALL: [SpecialBadge; 16] = [
         SpecialBadge::FoundingMember,
         SpecialBadge::Alumni,
         SpecialBadge::ExternalMentor,
         SpecialBadge::GameJamWinner,
+        SpecialBadge::GameJamChampion,
         SpecialBadge::GameJamParticipant,
         SpecialBadge::BugHunter,
         SpecialBadge::Contributor,
@@ -80,6 +82,7 @@ impl SpecialBadge {
             SpecialBadge::Alumni => "🎓 Ancien",
             SpecialBadge::ExternalMentor => "🧭 Mentor Externe",
             SpecialBadge::GameJamWinner => "🏆 Vainqueur de Jam",
+            SpecialBadge::GameJamChampion => "🥇 Champion de la Jam",
             SpecialBadge::GameJamParticipant => "🎲 Jammeur",
             SpecialBadge::BugHunter => "🐛 Chasseur de Bugs",
             SpecialBadge::Contributor => "🔧 Contributeur",
@@ -101,7 +104,8 @@ impl SpecialBadge {
             SpecialBadge::FoundingMember => "Membre fondateur de l'association.",
             SpecialBadge::Alumni => "Ancien membre, parti vers d'autres aventures.",
             SpecialBadge::ExternalMentor => "Professionnel invité comme mentor.",
-            SpecialBadge::GameJamWinner => "A remporté une Game Jam.",
+            SpecialBadge::GameJamWinner => "A remporté une catégorie d'une Game Jam.",
+            SpecialBadge::GameJamChampion => "A signé le meilleur jeu d'une Game Jam.",
             SpecialBadge::GameJamParticipant => "A participé à une Game Jam.",
             SpecialBadge::BugHunter => "A signalé un bug confirmé sur la plateforme.",
             SpecialBadge::Contributor => "A une PR mergée sur le dépôt de la plateforme.",
@@ -125,6 +129,7 @@ impl SpecialBadge {
             | SpecialBadge::MultiTracker
             | SpecialBadge::GameJamParticipant
             | SpecialBadge::GameJamWinner
+            | SpecialBadge::GameJamChampion
             | SpecialBadge::Validator
             | SpecialBadge::Mentor
             | SpecialBadge::NightOwl

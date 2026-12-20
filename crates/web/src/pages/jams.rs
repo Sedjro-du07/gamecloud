@@ -514,7 +514,6 @@ fn MyTeam(
     let (name, set_name) = signal(String::new());
     let (invite, set_invite) = signal(String::new());
     let (error, set_error) = signal(Option::<String>::None);
-    let (sending, set_sending) = signal(false);
     let create = Action::new(move |n: &String| {
         let n = n.clone();
         async move { create_jam_team(id.get_value(), n).await }
@@ -585,8 +584,8 @@ fn MyTeam(
                 {submissions_open.then(|| view! {
                     <Panel>
                         <h3 class="ui-h3">{if entry.is_some() { "Remplacer notre jeu" } else { "Rendre notre jeu" }}</h3>
-                        <Form attr:method="post" attr:action=submit_to attr:enctype="multipart/form-data"
-                            on:submit=move |_| set_sending.set(true)>
+                        // `assets/jam-upload.js` sends the file in pieces and fills in the progress.
+                        <Form attr:method="post" attr:action=submit_to attr:enctype="multipart/form-data" attr:data-envoi="1">
                             <Field id="rendu-titre" label="Titre du jeu" wide=true>
                                 <input id="rendu-titre" class="ui-control" type="text" name="title" required=true maxlength="120" />
                             </Field>
@@ -599,10 +598,12 @@ fn MyTeam(
                             <Field id="rendu-fichier" label="Fichier du jeu (500 Mo maximum)">
                                 <input id="rendu-fichier" class="ui-control" type="file" name="file" />
                             </Field>
+                            <div>
+                                <progress data-envoi-barre="1" aria-label="Progression de l'envoi" max="100" value="0" hidden=true style="width:100%"></progress>
+                                <p class="ui-meta" data-envoi-etat="1" aria-live="polite"></p>
+                            </div>
                             <FormActions>
-                                <Button kind=ButtonKind::Primary button_type="submit" icon=IconName::UploadSimple disabled=Signal::derive(move || sending.get())>
-                                    {move || if sending.get() { "Envoi en cours…" } else { "Rendre le jeu" }}
-                                </Button>
+                                <Button kind=ButtonKind::Primary button_type="submit" icon=IconName::UploadSimple>"Rendre le jeu"</Button>
                             </FormActions>
                         </Form>
                     </Panel>
@@ -643,8 +644,18 @@ fn Vote(jam: JamView) -> impl IntoView {
     }
     let categories = jam.categories.clone();
     let scores = jam.my_scores.clone();
+    let needed = games.len().min(gamecloud_shared::jams::MIN_RATED_GAMES);
+    let rated = RwSignal::new(scores.iter().map(|s| s.team_id.clone()).collect::<std::collections::BTreeSet<_>>());
     view! {
         <Section title="Vote" lead>
+            {move || {
+                let done = rated.with(std::collections::BTreeSet::len);
+                if done >= needed {
+                    view! { <Notice kind=NoticeKind::Success>"Ton vote compte. Tu peux encore le changer jusqu'à la fin."</Notice> }
+                } else {
+                    view! { <Notice kind=NoticeKind::Info>{format!("Note au moins {needed} jeux pour que ton vote compte : {done} pour l'instant.")}</Notice> }
+                }
+            }}
             <DenseList label="Jeux à noter">
                 {games.into_iter().map(|g| {
                     let team_id = g.id.clone();
@@ -654,6 +665,7 @@ fn Vote(jam: JamView) -> impl IntoView {
                         let (saved, set_saved) = signal(current);
                         let (error, set_error) = signal(Option::<String>::None);
                         let (tid, cid) = (team_id.clone(), c.id.clone());
+                        let noted = team_id.clone();
                         let cast = Action::new(move |score: &u8| {
                             let (tid, cid, score) = (tid.clone(), cid.clone(), *score);
                             async move { vote_jam(jam_id.get_value(), tid, cid, score).await.map(|()| score) }
@@ -661,7 +673,11 @@ fn Vote(jam: JamView) -> impl IntoView {
                         Effect::new(move |_| {
                             if let Some(r) = cast.value().get() {
                                 match r {
-                                    Ok(s) => { set_saved.set(Some(s)); set_error.set(None); }
+                                    Ok(s) => {
+                                        set_saved.set(Some(s));
+                                        set_error.set(None);
+                                        rated.update(|r| { r.insert(noted.clone()); });
+                                    }
                                     Err(e) => set_error.set(Some(e.to_string())),
                                 }
                             }

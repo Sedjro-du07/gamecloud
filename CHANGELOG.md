@@ -1,5 +1,17 @@
 # Changelog
 
+## Décembre 2026 — rendre un gros jeu, voter, être champion
+
+- **Envoi par morceaux** : le fichier d'un jeu part par morceaux de 4 Mo, avec
+  une barre de progression. L'hébergeur coupe toute requête au bout de cinq
+  minutes ; désormais un morceau raté repart, et un envoi interrompu reprend
+  où il s'était arrêté.
+- **Trois jeux notés au moins** : à la publication, les votes de quelqu'un qui
+  a noté moins de trois jeux ne comptent pas (moins s'il y en a moins à noter).
+  La page de vote dit où chacun en est.
+- **Badge « Champion de la Jam »** pour le meilleur jeu, en plus de « Vainqueur
+  de Jam » (migration 0037).
+
 ## Décembre 2026 — la page d'une jam est plus claire
 
 - **Support de présentation** : le Bureau dépose un PowerPoint, un ODP ou un

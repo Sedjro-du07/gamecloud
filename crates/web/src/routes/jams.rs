@@ -2,6 +2,10 @@
 //!
 //! - `POST /api/jams/:id/entry`            — hand in the team's game (multipart:
 //!   `title`, `description`, `url`, `file`); back to the jam page.
+//! - `POST /api/jams/:id/uploads?size=`    — start sending a game in pieces; answers its id.
+//! - `PUT  /api/jams/:id/uploads/:upload?offset=` — one piece; answers the size
+//!   received so far. The form then names the upload instead of carrying the file:
+//!   the host cuts any request after five minutes, too short for a large game.
 //! - `GET  /api/jams/entries/:team/file`   — download a game, for members.
 //! - `POST /api/jams/:id/support`          — add or replace the slides the jam is
 //!   presented with (multipart: `file`), for the Bureau; back to the jam page.
@@ -11,10 +15,11 @@
 //! Everything else (teams, votes, results) is a server function.
 
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path, State},
-    http::header,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use gamecloud_shared::roles::Action;
@@ -37,11 +42,144 @@ pub fn router() -> Router<AppState> {
         // The upload streams to disk and enforces its own 500 MB cap.
         .route("/{id}/entry", post(submit).layer(DefaultBodyLimit::disable()))
         .route("/entries/{team}/file", get(download))
+        .route("/{id}/uploads", post(start_upload))
+        .route("/{id}/uploads/{upload}", put(receive_piece))
         .route("/{id}/support", get(support).post(add_support).layer(DefaultBodyLimit::disable()))
 }
 
 fn dir(state: &AppState) -> std::path::PathBuf {
     state.config().shares_dir.join("jams")
+}
+
+/// `ENOSPC`: the disk is full.
+const NO_SPACE: i32 = 28;
+
+/// Where a game being sent in pieces waits. One file per member and upload,
+/// so nobody can write to, or hand in, somebody else's.
+fn pieces(state: &AppState) -> std::path::PathBuf {
+    dir(state).join("envois")
+}
+
+fn piece_path(state: &AppState, user: Uuid, upload: Uuid) -> std::path::PathBuf {
+    pieces(state).join(format!("{user}_{upload}"))
+}
+
+/// An answer the upload script shows as it is.
+fn say(status: StatusCode, message: &str) -> Response {
+    (status, message.to_string()).into_response()
+}
+
+fn piece_error(e: WebError) -> Response {
+    match e {
+        WebError::Validation(m) => say(StatusCode::UNPROCESSABLE_ENTITY, &m),
+        WebError::Unauthorized => say(StatusCode::UNAUTHORIZED, "Connecte-toi d'abord, puis recommence."),
+        WebError::NotFound => say(StatusCode::NOT_FOUND, "Cet envoi n'existe plus. Recommence."),
+        other => {
+            tracing::error!(error = ?other, "jam piece failed");
+            say(StatusCode::INTERNAL_SERVER_ERROR, "")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct UploadStart {
+    size: u64,
+}
+
+async fn start_upload(
+    State(state): State<AppState>,
+    user: Option<CurrentUser>,
+    Path(id): Path<Uuid>,
+    Query(start): Query<UploadStart>,
+) -> Response {
+    let result = async {
+        let user = user.ok_or(WebError::Unauthorized)?;
+        if start.size == 0 || start.size > uploads::MAX_UPLOAD_BYTES {
+            return Err(WebError::Validation("fichier vide ou trop volumineux (500 Mo maximum)".into()));
+        }
+        // Refused now rather than once the whole file has been sent.
+        jams::may_submit(state.pool(), id, user.id).await?;
+        let dir = pieces(&state);
+        tokio::fs::create_dir_all(&dir).await.map_err(io_error)?;
+        discard_pieces(&dir, user.id).await;
+        let upload = Uuid::new_v4();
+        tokio::fs::File::create(piece_path(&state, user.id, upload)).await.map_err(io_error)?;
+        Ok(upload)
+    }
+    .await;
+    match result {
+        Ok(upload) => say(StatusCode::OK, &upload.to_string()),
+        Err(e) => piece_error(e),
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)] // `map_err` hands it over by value
+fn io_error(e: std::io::Error) -> WebError {
+    WebError::Internal(anyhow::anyhow!("jam pieces: {e}"))
+}
+
+/// Remove this member's earlier upload, and any left behind for a day.
+async fn discard_pieces(dir: &std::path::Path, user: Uuid) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else { return };
+    let mine = format!("{user}_");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let stale = match entry.metadata().await.and_then(|m| m.modified()) {
+            Ok(at) => at.elapsed().is_ok_and(|age| age.as_secs() > 86_400),
+            Err(_) => false,
+        };
+        if stale || entry.file_name().to_string_lossy().starts_with(&mine) {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PieceAt {
+    offset: u64,
+}
+
+/// Write one piece where it belongs. Sending the same piece twice is harmless,
+/// so the script can retry when it did not get the answer.
+async fn receive_piece(
+    State(state): State<AppState>,
+    user: Option<CurrentUser>,
+    Path((_, upload)): Path<(Uuid, Uuid)>,
+    Query(PieceAt { offset }): Query<PieceAt>,
+    body: Bytes,
+) -> Response {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    let Some(user) = user else { return piece_error(WebError::Unauthorized) };
+    let Ok(mut file) = tokio::fs::OpenOptions::new().write(true).open(piece_path(&state, user.id, upload)).await else {
+        return piece_error(WebError::NotFound);
+    };
+    let had = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => return piece_error(io_error(e)),
+    };
+    if offset > had {
+        return say(StatusCode::CONFLICT, &had.to_string());
+    }
+    let end = offset + body.len() as u64;
+    if end > uploads::MAX_UPLOAD_BYTES {
+        return piece_error(WebError::Validation("fichier trop volumineux (500 Mo maximum)".into()));
+    }
+    let written = async {
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        file.write_all(&body).await?;
+        file.flush().await
+    }
+    .await;
+    if let Err(e) = written {
+        // Drop the half-written piece: what remains is whole pieces only.
+        let _ = file.set_len(had).await;
+        if e.raw_os_error() == Some(NO_SPACE) {
+            tracing::error!("no space left for jam entries");
+            return say(StatusCode::INSUFFICIENT_STORAGE, "Le site n'a plus assez de place. Mets ton jeu sur itch.io et rends le lien, sans fichier.");
+        }
+        return piece_error(io_error(e));
+    }
+    say(StatusCode::OK, &had.max(end).to_string())
 }
 
 fn back(jam: Uuid, done: &str, result: WebResult<()>) -> Response {
@@ -91,12 +229,16 @@ async fn receive(state: &AppState, jam_id: Uuid, user_id: Uuid, mut multipart: M
         .map_err(|e| WebError::Internal(anyhow::anyhow!("jam dir: {e}")))?;
 
     let mut entry = jams::NewEntry::default();
+    let (mut upload, mut upload_name, mut upload_size) = (None, String::new(), String::new());
     let read: WebResult<()> = async {
         while let Some(mut field) = multipart.next_field().await.map_err(unreadable)? {
             match field.name().unwrap_or_default() {
                 "title" => entry.title = field.text().await.map_err(unreadable)?,
                 "description" => entry.description = Some(field.text().await.map_err(unreadable)?),
                 "url" => entry.url = Some(field.text().await.map_err(unreadable)?),
+                "upload" => upload = Uuid::parse_str(&field.text().await.map_err(unreadable)?).ok(),
+                "upload_name" => upload_name = field.text().await.map_err(unreadable)?,
+                "upload_size" => upload_size = field.text().await.map_err(unreadable)?,
                 "file" => {
                     let Some(name) = field.file_name().filter(|n| !n.is_empty()).map(uploads::clean_filename) else {
                         continue;
@@ -111,6 +253,22 @@ async fn receive(state: &AppState, jam_id: Uuid, user_id: Uuid, mut multipart: M
                 }
                 _ => {}
             }
+        }
+        // Sent in pieces beforehand: take the file it made.
+        if let Some(upload) = upload {
+            let path = piece_path(state, user_id, upload);
+            let written = uploads::measure(&path).await?;
+            if written.size == 0 || written.size.to_string() != upload_size {
+                return Err(WebError::Validation("le fichier n'est pas arrivé en entier, réessaie".into()));
+            }
+            let stored = Uuid::new_v4().to_string();
+            tokio::fs::rename(&path, dir.join(&stored)).await.map_err(io_error)?;
+            entry.file = Some((
+                uploads::clean_filename(&upload_name),
+                i64::try_from(written.size).unwrap_or(i64::MAX),
+                written.checksum,
+                stored,
+            ));
         }
         Ok(())
     }
@@ -129,7 +287,12 @@ async fn receive(state: &AppState, jam_id: Uuid, user_id: Uuid, mut multipart: M
         }
         Err(e) => {
             if let Some((_, _, _, stored)) = &entry.file {
-                let _ = tokio::fs::remove_file(dir.join(stored)).await;
+                let stored = dir.join(stored);
+                // Sent in pieces: kept, so correcting the form does not resend it.
+                let _ = match upload {
+                    Some(upload) => tokio::fs::rename(stored, piece_path(state, user_id, upload)).await,
+                    None => tokio::fs::remove_file(stored).await,
+                };
             }
             Err(e)
         }
