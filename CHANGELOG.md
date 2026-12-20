@@ -1,5 +1,20 @@
 # Changelog
 
+## Décembre 2026 — un jury spécial et un vote expliqué
+
+- **Deux résultats par catégorie** : celui du jury spécial et celui des votes.
+  Leur moyenne donne la note finale, et la page des résultats montre les deux
+  pour chaque jeu. Le Bureau vote désormais comme tout le monde.
+- **Jury spécial** : sur la page d'une jam, le Bureau crée un lien d'invitation
+  par personne, sans compte ni Discord. Elle confirme sa place, puis note les
+  jeux sur sa page `/jury/…` (migration 0038).
+- **« Meilleur jeu » se calcule** à partir des autres catégories, selon leur
+  poids (Winter Jam : gameplay 35, originalité 25, direction artistique 20,
+  finition 20).
+- **« Coup de cœur du public »** : une catégorie que seuls les votes décident.
+- **« Comment noter »** : ce que veut dire chaque note, et quoi regarder dans
+  chaque catégorie, avec son poids.
+
 ## Décembre 2026 — rendre un gros jeu, voter, être champion
 
 - **Envoi par morceaux** : le fichier d'un jeu part par morceaux de 4 Mo, avec

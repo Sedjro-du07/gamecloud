@@ -4291,6 +4291,73 @@ fn present_jam_card(j: &crate::db::queries::jams::Jam, now: chrono::DateTime<chr
     }
 }
 
+#[cfg(feature = "ssr")]
+fn present_category(c: &crate::db::queries::jams::Category) -> crate::api::JamCategoryItem {
+    crate::api::JamCategoryItem {
+        id: c.id.to_string(),
+        name: c.name.clone(),
+        reward: c.reward.clone(),
+        xp_reward: c.xp_reward,
+        kind: c.kind.clone(),
+        weight: c.weight,
+    }
+}
+
+#[cfg(feature = "ssr")]
+fn present_team(t: &crate::db::queries::jams::Team, mine: bool) -> crate::api::JamTeamItem {
+    crate::api::JamTeamItem {
+        id: t.id.to_string(),
+        name: t.name.clone(),
+        members: t.members.clone(),
+        mine,
+        entry: t.entry.as_ref().map(|e| crate::api::JamEntryItem {
+            title: e.title.clone(),
+            description: e.description.clone(),
+            url: e.url.clone(),
+            file: e.filename.as_ref().map(|f| format!("{f} ({})", crate::api::format_bytes(e.size_bytes.unwrap_or(0)))),
+            when: crate::db::queries::jams::local_stamp(e.submitted_at),
+        }),
+    }
+}
+
+/// Each category's winner and ranking, once published; nothing before.
+#[cfg(feature = "ssr")]
+async fn jam_results(
+    pool: &sqlx::PgPool,
+    jam: &crate::db::queries::jams::Jam,
+    categories: &[crate::db::queries::jams::Category],
+    teams: &[crate::db::queries::jams::Team],
+) -> crate::error::WebResult<Vec<crate::api::JamResult>> {
+    use crate::db::queries::jams;
+    if jam.results_published_at.is_none() {
+        return Ok(Vec::new());
+    }
+    let awards = jams::awards(pool, jam.id).await?;
+    let standings = jams::standings(pool, jam.id, categories, teams).await?;
+    let team = |id: uuid::Uuid| teams.iter().find(|t| t.id == id);
+    Ok(categories
+        .iter()
+        .map(|c| {
+            let won = awards.get(&c.id).and_then(|(t, s)| team(*t).map(|x| (x, *s)));
+            crate::api::JamResult {
+                category: c.name.clone(),
+                reward: c.reward.clone(),
+                xp_reward: c.xp_reward,
+                team: won.map(|(t, _)| t.name.clone()),
+                members: won.map(|(t, _)| t.members.clone()).unwrap_or_default(),
+                score: won.map(|(_, s)| format!("{s:.2} / 5").replace('.', ",")),
+                ranking: standings
+                    .get(&c.id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s.score.is_some())
+                    .filter_map(|s| team(s.entry).map(|t| format!("{} : {}", t.name, jams::score_line(s))))
+                    .collect(),
+            }
+        })
+        .collect())
+}
+
 /// Who is asking: signed in, a member, on the Bureau.
 #[cfg(feature = "ssr")]
 async fn jam_viewer(state: &crate::state::AppState) -> Result<(uuid::Uuid, bool, bool), ServerFnError> {
@@ -4346,7 +4413,7 @@ pub async fn get_jams() -> Result<JamsView, ServerFnError> {
 pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
     #[cfg(feature = "ssr")]
     {
-        use crate::api::{JamCategoryItem, JamEntryItem, JamResult, JamScore, JamTeamItem};
+        use crate::api::{JamScore, JurorItem};
         use crate::db::queries::jams;
         let fail = |e: crate::error::WebError| ServerFnError::new(e.to_string());
         let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
@@ -4362,7 +4429,6 @@ pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
         let teams = jams::teams(pool, id).await.map_err(fail)?;
         let mine = jams::team_of(pool, id, viewer).await.map_err(fail)?;
         let my_scores = jams::my_votes(pool, id, viewer).await.map_err(fail)?;
-        let awards = jams::awards(pool, id).await.map_err(fail)?;
         // Slides often give the theme away: before the start, the Bureau only.
         let support = if can_organise || jam.phase(now).theme_revealed() {
             jams::support(pool, id)
@@ -4372,24 +4438,10 @@ pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
         } else {
             None
         };
-        let results = if jam.results_published_at.is_some() {
-            categories
-                .iter()
-                .map(|c| {
-                    let won = awards.get(&c.id).and_then(|(t, s)| teams.iter().find(|x| x.id == *t).map(|x| (x, *s)));
-                    JamResult {
-                        category: c.name.clone(),
-                        reward: c.reward.clone(),
-                        xp_reward: c.xp_reward,
-                        team: won.map(|(t, _)| t.name.clone()),
-                        members: won.map(|(t, _)| t.members.clone()).unwrap_or_default(),
-                        score: won.map(|(_, s)| format!("{s:.2} / 5")),
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let results = jam_results(pool, &jam, &categories, &teams).await.map_err(fail)?;
+        let jurors = jams::jurors(pool, id).await.map_err(fail)?;
+        let judged = categories.iter().filter(|c| c.kind() == gamecloud_shared::jams::CategoryKind::Judged).count();
+        let expected = judged * teams.iter().filter(|t| t.entry.is_some()).count();
         return Ok(JamView {
             card: present_jam_card(&jam, now),
             description: jam.description.clone(),
@@ -4397,26 +4449,23 @@ pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
             support,
             max_team_size: jam.max_team_size,
             participation_xp: jam.participation_xp,
-            categories: categories
-                .iter()
-                .map(|c| JamCategoryItem { id: c.id.to_string(), name: c.name.clone(), reward: c.reward.clone(), xp_reward: c.xp_reward })
-                .collect(),
-            teams: teams
-                .iter()
-                .map(|t| JamTeamItem {
-                    id: t.id.to_string(),
-                    name: t.name.clone(),
-                    members: t.members.clone(),
-                    mine: mine == Some(t.id),
-                    entry: t.entry.as_ref().map(|e| JamEntryItem {
-                        title: e.title.clone(),
-                        description: e.description.clone(),
-                        url: e.url.clone(),
-                        file: e.filename.as_ref().map(|f| format!("{f} ({})", crate::api::format_bytes(e.size_bytes.unwrap_or(0)))),
-                        when: jams::local_stamp(e.submitted_at),
-                    }),
-                })
-                .collect(),
+            categories: categories.iter().map(present_category).collect(),
+            jury_size: jurors.iter().filter(|r| r.accepted_at.is_some()).count(),
+            jurors: if can_organise {
+                jurors
+                    .into_iter()
+                    .map(|r| JurorItem {
+                        id: r.id.to_string(),
+                        link: format!("{}/jury/{}", state.config().public_origin.trim_end_matches('/'), r.token),
+                        name: r.name,
+                        accepted: r.accepted_at.map(jams::local_stamp),
+                        progress: format!("{} notes sur {expected}", r.scores),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            teams: teams.iter().map(|t| present_team(t, mine == Some(t.id))).collect(),
             is_member,
             can_organise,
             my_scores: my_scores
@@ -4434,7 +4483,7 @@ pub async fn get_jam(id: String) -> Result<JamView, ServerFnError> {
     }
 }
 
-/// Open a jam. Bureau only. `categories` is one per line: "Nom | récompense | XP".
+/// Open a jam. Bureau only. `categories` is one per line: "Nom | récompense | XP | poids".
 ///
 /// # Errors
 /// Returns a `ServerFnError` when the caller is not in the Bureau or the jam is invalid.
@@ -4470,7 +4519,15 @@ pub async fn create_jam(
                     .map_err(|_| ServerFnError::new(format!("l'XP de « {name} » doit être un nombre")))?,
                 _ => 200,
             };
-            cats.push((name, reward, xp));
+            let weight = match parts.next() {
+                Some(w) if !w.is_empty() => w
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<i16>()
+                    .map_err(|_| ServerFnError::new(format!("le poids de « {name} » doit être un nombre")))?,
+                _ => 1,
+            };
+            cats.push((name, reward, xp, weight));
         }
         let new = NewJam {
             title,
@@ -4647,7 +4704,148 @@ pub async fn leave_jam_team(jam_id: String) -> Result<(), ServerFnError> {
     }
 }
 
-/// Score a game in a category, 1 to 5. The Bureau votes as the jury.
+/// Invite somebody on a jam's special jury. Bureau only.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller is not in the Bureau, without a
+/// name or once the vote is closed.
+#[server(InviteJuror, "/_fn")]
+pub async fn invite_juror(jam_id: String, name: String) -> Result<(), ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let by = require_bureau(&state).await?;
+        return crate::db::queries::jams::invite_juror(state.pool(), parse_id(&jam_id)?, &name, by)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()));
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = (jam_id, name);
+        Ok(())
+    }
+}
+
+/// Take somebody off the special jury, with their scores. Bureau only.
+///
+/// # Errors
+/// Returns a `ServerFnError` when the caller is not in the Bureau or the vote
+/// is closed.
+#[server(RemoveJuror, "/_fn")]
+pub async fn remove_juror(id: String) -> Result<(), ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let by = require_bureau(&state).await?;
+        return crate::db::queries::jams::remove_juror(state.pool(), parse_id(&id)?, by)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()));
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = id;
+        Ok(())
+    }
+}
+
+/// A special juror's page. No account: the link is the key.
+///
+/// # Errors
+/// Returns a `ServerFnError` for an unknown link.
+#[server(GetJury, "/_fn")]
+pub async fn get_jury(token: String) -> Result<crate::api::JuryView, ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        use crate::db::queries::jams;
+        use gamecloud_shared::jams::Phase;
+        let fail = |e: crate::error::WebError| ServerFnError::new(e.to_string());
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        let pool = state.pool();
+        let juror = jams::juror_by_token(pool, &token).await.map_err(|_| {
+            ServerFnError::new("cette invitation n'est plus valable : demande un nouveau lien au Bureau")
+        })?;
+        let jam = jams::find(pool, juror.jam_id).await.map_err(fail)?;
+        let now = chrono::Utc::now();
+        let categories = jams::categories(pool, jam.id).await.map_err(fail)?;
+        let teams = jams::teams(pool, jam.id).await.map_err(fail)?;
+        let open = juror.accepted_at.is_some() && !matches!(jam.phase(now), Phase::Registration | Phase::Running);
+        return Ok(crate::api::JuryView {
+            card: present_jam_card(&jam, now),
+            accepted: juror.accepted_at.is_some(),
+            description: jam.description.clone(),
+            categories: categories.iter().map(present_category).collect(),
+            games: if open {
+                teams.iter().filter(|t| t.entry.is_some()).map(|t| present_team(t, false)).collect()
+            } else {
+                Vec::new()
+            },
+            scores: jams::jury_scores(pool, juror.id)
+                .await
+                .map_err(fail)?
+                .into_iter()
+                .map(|(t, c, score)| crate::api::JamScore {
+                    team_id: t.to_string(),
+                    category_id: c.to_string(),
+                    score: u8::try_from(score).unwrap_or(0),
+                })
+                .collect(),
+            results: jam_results(pool, &jam, &categories, &teams).await.map_err(fail)?,
+            name: juror.name,
+        });
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = token;
+        Ok(crate::api::JuryView::default())
+    }
+}
+
+/// A special juror confirms their place.
+///
+/// # Errors
+/// Returns a `ServerFnError` for an unknown link.
+#[server(AcceptJury, "/_fn")]
+pub async fn accept_jury(token: String) -> Result<(), ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        return crate::db::queries::jams::accept_jury(state.pool(), &token)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()));
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = token;
+        Ok(())
+    }
+}
+
+/// A special juror scores a game, 1 to 5.
+///
+/// # Errors
+/// Returns a `ServerFnError` outside the vote or before confirming.
+#[server(JuryVote, "/_fn")]
+pub async fn jury_vote(token: String, team_id: String, category_id: String, score: u8) -> Result<(), ServerFnError> {
+    #[cfg(feature = "ssr")]
+    {
+        let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
+        return crate::db::queries::jams::jury_vote(state.pool(), &token, parse_id(&team_id)?, parse_id(&category_id)?, score)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()));
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    {
+        let _ = (token, team_id, category_id, score);
+        Ok(())
+    }
+}
+
+/// Score a game in a category, 1 to 5, as a member.
 ///
 /// # Errors
 /// Returns a `ServerFnError` outside the vote or for one's own game.
@@ -4656,14 +4854,13 @@ pub async fn vote_jam(jam_id: String, team_id: String, category_id: String, scor
     #[cfg(feature = "ssr")]
     {
         let state = ctx::state().ok_or_else(|| ServerFnError::new("no request context"))?;
-        let (user, _, bureau) = jam_viewer(&state).await?;
+        let (user, _, _) = jam_viewer(&state).await?;
         crate::db::queries::jams::vote(
             state.pool(),
             parse_id(&jam_id)?,
             parse_id(&team_id)?,
             parse_id(&category_id)?,
             user,
-            bureau,
             score,
         )
         .await

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use gamecloud_shared::{
-    jams::{crowns_champion, winner, Phase, Vote, MIN_RATED_GAMES},
+    jams::{crowns_champion, order, overall, standing, CategoryKind, Part, Phase, Standing, Vote, MIN_RATED_GAMES},
     roles::SpecialBadge,
     xp::XpSource,
 };
@@ -109,6 +109,18 @@ pub struct Category {
     pub reward: Option<String>,
     /// XP for each member of the winning team.
     pub xp_reward: i32,
+    /// How it is decided, as stored.
+    pub kind: String,
+    /// Its share of the overall category.
+    pub weight: i16,
+}
+
+impl Category {
+    /// How it is decided.
+    #[must_use]
+    pub fn kind(&self) -> CategoryKind {
+        CategoryKind::parse(&self.kind)
+    }
 }
 
 /// A jam's categories, in the Bureau's order.
@@ -117,7 +129,7 @@ pub struct Category {
 /// Propagates database errors.
 pub async fn categories(pool: &PgPool, jam_id: Uuid) -> WebResult<Vec<Category>> {
     Ok(sqlx::query_as::<_, Category>(
-        "SELECT id, name, reward, xp_reward FROM jam_categories WHERE jam_id = $1 ORDER BY position",
+        "SELECT id, name, reward, xp_reward, kind, weight FROM jam_categories WHERE jam_id = $1 ORDER BY position",
     )
     .bind(jam_id)
     .fetch_all(pool)
@@ -145,8 +157,8 @@ pub struct NewJam {
     pub max_team_size: i16,
     /// XP for everybody who hands in a game.
     pub participation_xp: i32,
-    /// Categories: name, reward, XP.
-    pub categories: Vec<(String, Option<String>, i32)>,
+    /// Categories: name, reward, XP, weight in the overall one.
+    pub categories: Vec<(String, Option<String>, i32, i16)>,
 }
 
 fn invalid<T>(message: &str) -> WebResult<T> {
@@ -185,7 +197,7 @@ pub fn validate(new: &NewJam, now: DateTime<Utc>) -> WebResult<()> {
         return invalid("ajoute au moins une catégorie de récompense");
     }
     let mut seen = std::collections::HashSet::new();
-    for (name, _, xp) in &new.categories {
+    for (name, _, xp, weight) in &new.categories {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 60 {
             return invalid("chaque catégorie a un nom (60 caractères maximum)");
@@ -196,6 +208,12 @@ pub fn validate(new: &NewJam, now: DateTime<Utc>) -> WebResult<()> {
         if !(0..=2000).contains(xp) {
             return invalid("l'XP d'une catégorie va de 0 à 2000");
         }
+        if !(0..=100).contains(weight) {
+            return invalid("le poids d'une catégorie va de 0 à 100");
+        }
+    }
+    if !new.categories.iter().any(|c| CategoryKind::of_name(&c.0) == CategoryKind::Judged) {
+        return invalid("ajoute au moins une catégorie à noter : « Meilleur jeu » se calcule à partir des autres");
     }
     Ok(())
 }
@@ -227,15 +245,17 @@ pub async fn create(pool: &PgPool, channels: DiscordChannels, new: &NewJam, by: 
     .bind(by)
     .fetch_one(&mut *tx)
     .await?;
-    for (position, (name, reward, xp_reward)) in new.categories.iter().enumerate() {
+    for (position, (name, reward, xp_reward, weight)) in new.categories.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO jam_categories (jam_id, name, reward, xp_reward, position) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO jam_categories (jam_id, name, reward, xp_reward, position, kind, weight) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(name.trim())
         .bind(reward.as_deref().map(str::trim).filter(|r| !r.is_empty()))
         .bind(xp_reward)
         .bind(i16::try_from(position).unwrap_or(i16::MAX))
+        .bind(CategoryKind::of_name(name).as_str())
+        .bind(weight)
         .execute(&mut *tx)
         .await?;
     }
@@ -753,7 +773,6 @@ pub async fn vote(
     team_id: Uuid,
     category_id: Uuid,
     voter: Uuid,
-    jury: bool,
     score: u8,
 ) -> WebResult<()> {
     require_member(pool, voter).await?;
@@ -767,22 +786,14 @@ pub async fn vote(
     if team_of(pool, jam_id, voter).await? == Some(team_id) {
         return invalid("tu ne votes pas pour ton propre jeu");
     }
-    let valid: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM jam_entries WHERE team_id = $1 AND jam_id = $3) \
-            AND EXISTS (SELECT 1 FROM jam_categories WHERE id = $2 AND jam_id = $3)",
-    )
-    .bind(team_id)
-    .bind(category_id)
-    .bind(jam_id)
-    .fetch_one(pool)
-    .await?;
-    if !valid {
-        return invalid("ce jeu ou cette catégorie n'existe pas dans cette jam");
+    let kind = scored_kind(pool, jam_id, team_id, category_id).await?;
+    if kind == CategoryKind::Overall {
+        return invalid("cette catégorie se calcule à partir des autres : on ne la note pas");
     }
     sqlx::query(
         r#"
         INSERT INTO jam_votes (category_id, team_id, voter_id, jam_id, score, jury)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        VALUES ($1, $2, $3, $4, $5, FALSE)
         ON CONFLICT (category_id, team_id, voter_id) DO UPDATE
            SET score = EXCLUDED.score, jury = EXCLUDED.jury, voted_at = NOW()
         "#,
@@ -792,7 +803,6 @@ pub async fn vote(
     .bind(voter)
     .bind(jam_id)
     .bind(i16::from(score))
-    .bind(jury)
     .execute(pool)
     .await?;
     Ok(())
@@ -816,9 +826,214 @@ pub async fn my_votes(pool: &PgPool, jam_id: Uuid, voter: Uuid) -> WebResult<Has
         .collect())
 }
 
-/// Every vote of a jam that counts, by (category, team). Those of somebody
-/// who rated fewer than [`MIN_RATED_GAMES`] games are left out, unless they
-/// rated every game they could.
+/// How a category is decided, once sure it and the game are in this jam.
+async fn scored_kind(pool: &PgPool, jam_id: Uuid, team_id: Uuid, category_id: Uuid) -> WebResult<CategoryKind> {
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM jam_categories WHERE id = $2 AND jam_id = $3 \
+            AND EXISTS (SELECT 1 FROM jam_entries WHERE team_id = $1 AND jam_id = $3)",
+    )
+    .bind(team_id)
+    .bind(category_id)
+    .bind(jam_id)
+    .fetch_optional(pool)
+    .await?;
+    match kind {
+        Some(k) => Ok(CategoryKind::parse(&k)),
+        None => invalid("ce jeu ou cette catégorie n'existe pas dans cette jam"),
+    }
+}
+
+/// Somebody on a jam's special jury.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Juror {
+    /// Row id.
+    pub id: Uuid,
+    /// The jam.
+    pub jam_id: Uuid,
+    /// Name the Bureau gave.
+    pub name: String,
+    /// Their private link's key.
+    pub token: String,
+    /// When they confirmed.
+    pub accepted_at: Option<DateTime<Utc>>,
+    /// Scores given.
+    pub scores: i64,
+}
+
+const SELECT_JUROR: &str = "SELECT r.id, r.jam_id, r.name, r.token, r.accepted_at, \
+    (SELECT COUNT(*) FROM jam_jury_votes v WHERE v.juror_id = r.id) AS scores FROM jam_jurors r";
+
+/// A jam's jurors, in the order they were invited.
+///
+/// # Errors
+/// Propagates database errors.
+pub async fn jurors(pool: &PgPool, jam_id: Uuid) -> WebResult<Vec<Juror>> {
+    Ok(sqlx::query_as::<_, Juror>(&format!("{SELECT_JUROR} WHERE r.jam_id = $1 ORDER BY r.invited_at"))
+        .bind(jam_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// The juror a private link belongs to.
+///
+/// # Errors
+/// `NotFound` for an unknown link.
+pub async fn juror_by_token(pool: &PgPool, token: &str) -> WebResult<Juror> {
+    sqlx::query_as::<_, Juror>(&format!("{SELECT_JUROR} WHERE r.token = $1"))
+        .bind(token)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(WebError::NotFound)
+}
+
+/// Invite somebody on the special jury.
+///
+/// # Errors
+/// `Validation` without a name or once the results are out.
+pub async fn invite_juror(pool: &PgPool, jam_id: Uuid, name: &str, by: Uuid) -> WebResult<()> {
+    let jam = find(pool, jam_id).await?;
+    if matches!(jam.phase(Utc::now()), Phase::Deliberation | Phase::Results) {
+        return invalid("le vote est clos : le jury ne change plus");
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return invalid("donne le nom de la personne (80 caractères maximum)");
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO jam_jurors (jam_id, name, token, invited_by) VALUES ($1, $2, $3, $4)")
+        .bind(jam_id)
+        .bind(name)
+        .bind(crate::services::tokens::generate())
+        .bind(by)
+        .execute(&mut *tx)
+        .await?;
+    audit::record_in_tx(&mut tx, Some(by), "jam.juror_invited", Some("game_jam"), Some(jam_id), serde_json::json!({ "name": name })).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Take somebody off the special jury, with their scores: the link stops working.
+///
+/// # Errors
+/// `NotFound` for an unknown juror; `Validation` once the vote is closed.
+pub async fn remove_juror(pool: &PgPool, id: Uuid, by: Uuid) -> WebResult<()> {
+    let found: Option<(Uuid, String)> = sqlx::query_as("SELECT jam_id, name FROM jam_jurors WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    let Some((jam_id, name)) = found else { return Err(WebError::NotFound) };
+    let jam = find(pool, jam_id).await?;
+    if matches!(jam.phase(Utc::now()), Phase::Deliberation | Phase::Results) {
+        return invalid("le vote est clos : le jury ne change plus");
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM jam_jurors WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    audit::record_in_tx(&mut tx, Some(by), "jam.juror_removed", Some("game_jam"), Some(jam_id), serde_json::json!({ "name": name })).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A juror confirms. Doing it twice changes nothing.
+///
+/// # Errors
+/// `NotFound` for an unknown link.
+pub async fn accept_jury(pool: &PgPool, token: &str) -> WebResult<()> {
+    let done = sqlx::query("UPDATE jam_jurors SET accepted_at = COALESCE(accepted_at, NOW()) WHERE token = $1")
+        .bind(token)
+        .execute(pool)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(WebError::NotFound);
+    }
+    Ok(())
+}
+
+/// A juror scores a game in a category.
+///
+/// # Errors
+/// `Validation` outside the vote, before confirming, in a category the jury
+/// does not score, or for a score outside 1–5.
+pub async fn jury_vote(pool: &PgPool, token: &str, team_id: Uuid, category_id: Uuid, score: u8) -> WebResult<()> {
+    let juror = juror_by_token(pool, token).await?;
+    if juror.accepted_at.is_none() {
+        return invalid("confirme d'abord ta place dans le jury");
+    }
+    if find(pool, juror.jam_id).await?.phase(Utc::now()) != Phase::Voting {
+        return invalid("le vote n'est pas ouvert");
+    }
+    if !(1..=5).contains(&score) {
+        return invalid("une note va de 1 à 5");
+    }
+    if scored_kind(pool, juror.jam_id, team_id, category_id).await? != CategoryKind::Judged {
+        return invalid("le jury ne note pas cette catégorie");
+    }
+    sqlx::query(
+        "INSERT INTO jam_jury_votes (category_id, team_id, juror_id, jam_id, score) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (category_id, team_id, juror_id) DO UPDATE SET score = EXCLUDED.score, voted_at = NOW()",
+    )
+    .bind(category_id)
+    .bind(team_id)
+    .bind(juror.id)
+    .bind(juror.jam_id)
+    .bind(i16::from(score))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A juror's own scores, by (team, category).
+///
+/// # Errors
+/// Propagates database errors.
+pub async fn jury_scores(pool: &PgPool, juror: Uuid) -> WebResult<Vec<(Uuid, Uuid, i16)>> {
+    Ok(sqlx::query_as("SELECT team_id, category_id, score FROM jam_jury_votes WHERE juror_id = $1")
+        .bind(juror)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Where every game stands in every category, best first.
+///
+/// # Errors
+/// Propagates database errors.
+pub async fn standings(
+    pool: &PgPool,
+    jam_id: Uuid,
+    cats: &[Category],
+    teams: &[Team],
+) -> WebResult<HashMap<Uuid, Vec<Standing<Uuid>>>> {
+    let all = votes(pool, jam_id).await?;
+    let of = |cat: Uuid, team: Uuid| standing(team, all.get(&(cat, team)).map_or(&[][..], Vec::as_slice));
+    let judged: Vec<&Category> = cats.iter().filter(|c| c.kind() == CategoryKind::Judged).collect();
+    Ok(cats
+        .iter()
+        .map(|c| {
+            let rows = teams
+                .iter()
+                .filter(|t| t.entry.is_some())
+                .map(|t| {
+                    if c.kind() != CategoryKind::Overall {
+                        return of(c.id, t.id);
+                    }
+                    let parts: Vec<_> = judged
+                        .iter()
+                        .map(|j| {
+                            let s = of(j.id, t.id);
+                            Part { jury: s.jury, members: s.members, weight: u16::try_from(j.weight).unwrap_or(0), votes: s.votes }
+                        })
+                        .collect();
+                    overall(t.id, &parts)
+                })
+                .collect();
+            (c.id, order(rows))
+        })
+        .collect())
+}
+
+/// Every vote of a jam that counts, by (category, team): the special jury's
+/// and the members'. Members' are left out from somebody
+/// who rated fewer than [`MIN_RATED_GAMES`] games, unless they rated every
+/// game they could.
 ///
 /// # Errors
 /// Propagates database errors.
@@ -826,7 +1041,7 @@ pub async fn votes(pool: &PgPool, jam_id: Uuid) -> WebResult<HashMap<(Uuid, Uuid
     let rows: Vec<(Uuid, Uuid, bool, i16)> =
         sqlx::query_as(
             r#"
-            SELECT v.category_id, v.team_id, v.jury, v.score
+            SELECT v.category_id, v.team_id, FALSE AS jury, v.score
               FROM jam_votes v
               JOIN (SELECT voter_id, COUNT(DISTINCT team_id) AS games
                       FROM jam_votes WHERE jam_id = $1 GROUP BY voter_id) r USING (voter_id)
@@ -836,6 +1051,8 @@ pub async fn votes(pool: &PgPool, jam_id: Uuid) -> WebResult<HashMap<(Uuid, Uuid
                     WHERE e.jam_id = $1
                       AND NOT EXISTS (SELECT 1 FROM jam_team_members m
                                        WHERE m.team_id = e.team_id AND m.user_id = v.voter_id)))
+            UNION ALL
+            SELECT category_id, team_id, TRUE, score FROM jam_jury_votes WHERE jam_id = $1
             "#,
         )
         .bind(jam_id)
@@ -877,7 +1094,7 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
     let cats = categories(pool, jam_id).await?;
     let teams = teams(pool, jam_id).await?;
     let entrants: Vec<&Team> = teams.iter().filter(|t| t.entry.is_some()).collect();
-    let all_votes = votes(pool, jam_id).await?;
+    let standings = standings(pool, jam_id, &cats, &teams).await?;
     let label = format!("Game jam : {}", jam.title);
 
     let mut tx = pool.begin().await?;
@@ -907,16 +1124,12 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
     // Each category: its winner, their XP and the winner's badge.
     let mut lines = Vec::new();
     for cat in &cats {
-        let ranked: Vec<(Uuid, Vec<Vote>)> = entrants
-            .iter()
-            .map(|t| (t.id, all_votes.get(&(cat.id, t.id)).cloned().unwrap_or_default()))
-            .collect();
-        let Some(winning) = winner(&ranked) else {
+        let first = standings.get(&cat.id).and_then(|s| s.first());
+        let Some((first, score)) = first.and_then(|s| s.score.map(|score| (s, score))) else {
             lines.push(format!("**{}** : aucun vote", cat.name));
             continue;
         };
-        let votes_for = all_votes.get(&(cat.id, winning)).cloned().unwrap_or_default();
-        let score = gamecloud_shared::jams::standing(winning, &votes_for).score.unwrap_or(0.0);
+        let winning = first.entry;
         #[allow(clippy::cast_possible_truncation)]
         let score32 = score as f32;
         sqlx::query("INSERT INTO jam_awards (category_id, jam_id, team_id, score) VALUES ($1, $2, $3, $4)")
@@ -942,7 +1155,7 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
                 }
             }
             let reward = cat.reward.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
-            lines.push(format!("**{}**{reward} : {} ({})", cat.name, team.name, team.members.join(", ")));
+            lines.push(format!("**{}**{reward} : {} ({}), {}", cat.name, team.name, team.members.join(", "), score_line(first)));
         }
     }
 
@@ -958,6 +1171,19 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// "4,20 / 5 (jury 4,50, votes 3,90)".
+#[must_use]
+pub fn score_line<T>(s: &Standing<T>) -> String {
+    let fr = |x: f64| format!("{x:.2}").replace('.', ",");
+    let total = s.score.map_or_else(|| "pas de note".to_string(), |x| format!("{} / 5", fr(x)));
+    match (s.jury, s.members) {
+        (Some(j), Some(m)) => format!("{total} (jury {}, votes {})", fr(j), fr(m)),
+        (Some(_), None) => format!("{total} (jury seul)"),
+        (None, Some(_)) => format!("{total} (votes seuls)"),
+        (None, None) => total,
+    }
 }
 
 async fn award_badge(
@@ -994,7 +1220,7 @@ mod tests {
             voting_ends_at: now + Duration::days(5),
             max_team_size: 4,
             participation_xp: 100,
-            categories: vec![("Meilleur jeu".into(), Some("Goodies".into()), 300)],
+            categories: vec![("Gameplay".into(), Some("Goodies".into()), 300, 1)],
         }
     }
 
@@ -1025,8 +1251,22 @@ mod tests {
         j.categories.clear();
         assert!(validate(&j, now).is_err());
         let mut j = jam(now);
-        j.categories.push(("meilleur JEU".into(), None, 100));
+        j.categories.push(("GAMEplay".into(), None, 100, 1));
         assert!(validate(&j, now).is_err());
+    }
+
+    #[test]
+    fn the_best_game_needs_categories_to_come_from() {
+        let now = Utc::now();
+        let mut j = jam(now);
+        j.categories = vec![("Meilleur jeu".into(), None, 300, 1)];
+        assert!(validate(&j, now).is_err());
+    }
+
+    #[test]
+    fn both_results_are_told() {
+        let s = Standing { entry: (), jury: Some(4.5), members: Some(3.9), score: Some(4.2), votes: 4 };
+        assert_eq!(score_line(&s), "4,20 / 5 (jury 4,50, votes 3,90)");
     }
 
     #[test]

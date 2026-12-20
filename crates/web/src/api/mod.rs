@@ -1146,6 +1146,46 @@ pub struct JamCategoryItem {
     pub reward: Option<String>,
     /// XP for each member of the winning team.
     pub xp_reward: i32,
+    /// `Judged` (jury and votes), `Overall` (worked out) or `Public` (votes).
+    pub kind: String,
+    /// Share of the overall category.
+    pub weight: i16,
+}
+
+/// Somebody on the special jury, for the Bureau.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JurorItem {
+    /// Row id, to remove them.
+    pub id: String,
+    /// Name.
+    pub name: String,
+    /// Their private link, to send them.
+    pub link: String,
+    /// When they confirmed.
+    pub accepted: Option<String>,
+    /// Scores given, out of those expected.
+    pub progress: String,
+}
+
+/// A special juror's own page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JuryView {
+    /// The jam.
+    pub card: JamCard,
+    /// The juror's name.
+    pub name: String,
+    /// They confirmed.
+    pub accepted: bool,
+    /// What the jam is about.
+    pub description: Option<String>,
+    /// Every category, to explain how the jam is decided.
+    pub categories: Vec<JamCategoryItem>,
+    /// Games handed in, once the vote opens.
+    pub games: Vec<JamTeamItem>,
+    /// The juror's own scores.
+    pub scores: Vec<JamScore>,
+    /// Winners, once published.
+    pub results: Vec<JamResult>,
 }
 
 /// A game handed in.
@@ -1204,6 +1244,8 @@ pub struct JamResult {
     pub members: Vec<String>,
     /// Final score out of 5, as text.
     pub score: Option<String>,
+    /// Every game, best first, with the jury's result and the votes'.
+    pub ranking: Vec<String>,
 }
 
 /// One jam, as its page shows it.
@@ -1227,8 +1269,12 @@ pub struct JamView {
     pub teams: Vec<JamTeamItem>,
     /// The viewer may take part.
     pub is_member: bool,
-    /// The viewer organises (the Bureau): votes as jury, publishes.
+    /// The viewer organises (the Bureau): invites the jury, publishes.
     pub can_organise: bool,
+    /// Special jurors who confirmed.
+    pub jury_size: usize,
+    /// The special jury, for the Bureau.
+    pub jurors: Vec<JurorItem>,
     /// The viewer's own scores.
     pub my_scores: Vec<JamScore>,
     /// Winners, once published.

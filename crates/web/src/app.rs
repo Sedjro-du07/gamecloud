@@ -30,7 +30,7 @@ use crate::{
         shares::SharesPage,
         tests::{ApplicationPage, PreRegistrationPage, TestsPage},
         involvement::{SheetPage, SheetPrintPage},
-        jams::{JamPage, JamsPage},
+        jams::{JamPage, JamsPage, JuryPage},
         track_detail::TrackDetailPage,
         tracks::TrackPickerPage,
     },
@@ -127,6 +127,7 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("fiche") view=SheetPage />
                     <Route path=StaticSegment("jams") view=JamsPage />
                     <Route path=(StaticSegment("jams"), ParamSegment("id")) view=JamPage />
+                    <Route path=(StaticSegment("jury"), ParamSegment("token")) view=JuryPage />
                     <Route path=(StaticSegment("fiche"), StaticSegment("imprimer")) view=SheetPrintPage />
                     <Route path=StaticSegment("kumo") view=KumoPage />
                     // Preview of the redesign's tokens and primitives; not in the menu.

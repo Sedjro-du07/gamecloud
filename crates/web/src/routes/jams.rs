@@ -7,6 +7,8 @@
 //!   received so far. The form then names the upload instead of carrying the file:
 //!   the host cuts any request after five minutes, too short for a large game.
 //! - `GET  /api/jams/entries/:team/file`   — download a game, for members.
+//! - `GET  /api/jams/jury/:token/:team`    — the same for a special juror, who has no
+//!   account: their private link is the key.
 //! - `POST /api/jams/:id/support`          — add or replace the slides the jam is
 //!   presented with (multipart: `file`), for the Bureau; back to the jam page.
 //! - `GET  /api/jams/:id/support`          — download them, for members. Before the
@@ -22,7 +24,7 @@ use axum::{
     routing::{get, post, put},
     Router,
 };
-use gamecloud_shared::roles::Action;
+use gamecloud_shared::{jams::Phase, roles::Action};
 use uuid::Uuid;
 
 use crate::{
@@ -44,6 +46,7 @@ pub fn router() -> Router<AppState> {
         .route("/entries/{team}/file", get(download))
         .route("/{id}/uploads", post(start_upload))
         .route("/{id}/uploads/{upload}", put(receive_piece))
+        .route("/jury/{token}/{team}", get(jury_download))
         .route("/{id}/support", get(support).post(add_support).layer(DefaultBodyLimit::disable()))
 }
 
@@ -309,6 +312,24 @@ async fn download(
     };
     if !users::is_member(state.pool(), user.id).await? {
         return Err(WebError::Forbidden);
+    }
+    let (stored, filename, size) = jams::entry_file(state.pool(), team).await?;
+    send(&state, &stored, &filename, size).await
+}
+
+/// A game, for a confirmed juror of its jam, once submissions are closed.
+async fn jury_download(
+    State(state): State<AppState>,
+    Path((token, team)): Path<(String, Uuid)>,
+) -> WebResult<Response> {
+    let juror = jams::juror_by_token(state.pool(), &token).await?;
+    let jam = jams::find(state.pool(), juror.jam_id).await?;
+    let closed = !matches!(jam.phase(chrono::Utc::now()), Phase::Registration | Phase::Running);
+    if juror.accepted_at.is_none() || !closed {
+        return Err(WebError::Forbidden);
+    }
+    if !jams::teams(state.pool(), jam.id).await?.iter().any(|t| t.id == team) {
+        return Err(WebError::NotFound);
     }
     let (stored, filename, size) = jams::entry_file(state.pool(), team).await?;
     send(&state, &stored, &filename, size).await
