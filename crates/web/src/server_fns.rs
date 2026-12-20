@@ -4333,7 +4333,7 @@ async fn jam_results(
         return Ok(Vec::new());
     }
     let awards = jams::awards(pool, jam.id).await?;
-    let standings = jams::standings(pool, jam.id, categories, teams).await?;
+    let standings = jams::standings(pool, jam, categories, teams).await?;
     let team = |id: uuid::Uuid| teams.iter().find(|t| t.id == id);
     Ok(categories
         .iter()

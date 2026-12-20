@@ -212,10 +212,24 @@ pub struct Standing<T> {
     pub jury: Option<f64>,
     /// Members' average out of 5, if members voted.
     pub members: Option<f64>,
-    /// The mean of the two available averages, out of 5.
+    /// The mean of the two available averages, out of 5, less any
+    /// penalty.
     pub score: Option<f64>,
     /// Votes cast.
     pub votes: usize,
+    /// Percent taken off the score for a late game, 0 when on time.
+    pub penalty: u8,
+}
+
+impl<T> Standing<T> {
+    /// The same standing with `percent` taken off its score.
+    #[must_use]
+    pub fn penalised(mut self, percent: u8) -> Self {
+        let percent = percent.min(100);
+        self.score = self.score.map(|s| s * (1.0 - f64::from(percent) / 100.0));
+        self.penalty = percent;
+        self
+    }
 }
 
 fn average(scores: impl Iterator<Item = u8>) -> Option<f64> {
@@ -228,7 +242,7 @@ fn average(scores: impl Iterator<Item = u8>) -> Option<f64> {
 pub fn standing<T>(entry: T, votes: &[Vote]) -> Standing<T> {
     let jury = average(votes.iter().filter(|v| v.jury).map(|v| v.score));
     let members = average(votes.iter().filter(|v| !v.jury).map(|v| v.score));
-    Standing { entry, jury, members, score: mean(jury, members), votes: votes.len() }
+    Standing { entry, jury, members, score: mean(jury, members), votes: votes.len(), penalty: 0 }
 }
 
 /// What one judged category brings to the overall score of a game.
@@ -262,7 +276,7 @@ pub fn overall<T>(entry: T, parts: &[Part]) -> Standing<T> {
     };
     let (jury, members) = (weighted(|p| p.jury), weighted(|p| p.members));
     let votes = parts.iter().map(|p| p.votes).sum();
-    Standing { entry, jury, members, score: mean(jury, members), votes }
+    Standing { entry, jury, members, score: mean(jury, members), votes, penalty: 0 }
 }
 
 const fn mean(jury: Option<f64>, members: Option<f64>) -> Option<f64> {
@@ -323,6 +337,17 @@ mod tests {
         assert!(!Phase::Registration.theme_revealed());
         assert!(Phase::Running.submissions_open() && Phase::Running.teams_open());
         assert!(!Phase::Voting.teams_open());
+    }
+
+    #[test]
+    fn a_late_game_loses_its_share() {
+        let s = standing("a", &[Vote { jury: true, score: 5 }, Vote { jury: false, score: 3 }]).penalised(10);
+        assert!((s.score.unwrap() - 3.6).abs() < 1e-9);
+        assert_eq!((s.jury, s.members, s.penalty), (Some(5.0), Some(3.0), 10));
+        let late = standing("late", &[Vote { jury: false, score: 5 }]).penalised(10);
+        let on_time = standing("on time", &[Vote { jury: false, score: 4 }]);
+        assert_eq!(order(vec![on_time, late])[0].entry, "late");
+        assert_eq!(standing::<&str>("a", &[]).penalised(10).score, None);
     }
 
     #[test]

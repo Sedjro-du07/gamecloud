@@ -46,6 +46,12 @@ pub struct Jam {
     pub max_team_size: i16,
     /// XP for everybody who handed in a game.
     pub participation_xp: i32,
+    /// Games handed in or replaced after this are late.
+    pub late_after: Option<DateTime<Utc>>,
+    /// Percent taken off a late game's final score.
+    pub late_penalty: i16,
+    /// Participation XP for a late game, instead of `participation_xp`.
+    pub late_xp: Option<i32>,
     /// When the results were published.
     pub results_published_at: Option<DateTime<Utc>>,
     /// Teams registered.
@@ -55,6 +61,18 @@ pub struct Jam {
 }
 
 impl Jam {
+    /// Whether a game handed in at `at` is late.
+    #[must_use]
+    pub fn is_late(&self, at: DateTime<Utc>) -> bool {
+        self.late_after.is_some_and(|after| at > after)
+    }
+
+    /// Whether `team`'s game is late.
+    #[must_use]
+    pub fn late_team(&self, team: &Team) -> bool {
+        team.entry.as_ref().is_some_and(|e| self.is_late(e.submitted_at))
+    }
+
     /// Where the jam stands at `now`.
     #[must_use]
     pub fn phase(&self, now: DateTime<Utc>) -> Phase {
@@ -70,7 +88,8 @@ impl Jam {
 
 const SELECT_JAM: &str = r#"
     SELECT j.id, j.title, j.description, j.rules, j.theme, j.starts_at, j.ends_at,
-           j.voting_ends_at, j.max_team_size, j.participation_xp, j.results_published_at,
+           j.voting_ends_at, j.max_team_size, j.participation_xp, j.late_after, j.late_penalty, j.late_xp,
+           j.results_published_at,
            (SELECT COUNT(*) FROM jam_teams t WHERE t.jam_id = j.id) AS teams,
            (SELECT COUNT(*) FROM jam_entries e WHERE e.jam_id = j.id) AS entries
       FROM game_jams j
@@ -998,11 +1017,14 @@ pub async fn jury_scores(pool: &PgPool, juror: Uuid) -> WebResult<Vec<(Uuid, Uui
 /// Propagates database errors.
 pub async fn standings(
     pool: &PgPool,
-    jam_id: Uuid,
+    jam: &Jam,
     cats: &[Category],
     teams: &[Team],
 ) -> WebResult<HashMap<Uuid, Vec<Standing<Uuid>>>> {
+    let jam_id = jam.id;
     let all = votes(pool, jam_id).await?;
+    let penalty = u8::try_from(jam.late_penalty.clamp(0, 100)).unwrap_or(0);
+    let late = |t: &Team, s: Standing<Uuid>| if jam.late_team(t) { s.penalised(penalty) } else { s };
     let of = |cat: Uuid, team: Uuid| standing(team, all.get(&(cat, team)).map_or(&[][..], Vec::as_slice));
     let judged: Vec<&Category> = cats.iter().filter(|c| c.kind() == CategoryKind::Judged).collect();
     Ok(cats
@@ -1013,7 +1035,7 @@ pub async fn standings(
                 .filter(|t| t.entry.is_some())
                 .map(|t| {
                     if c.kind() != CategoryKind::Overall {
-                        return of(c.id, t.id);
+                        return late(t, of(c.id, t.id));
                     }
                     let parts: Vec<_> = judged
                         .iter()
@@ -1022,7 +1044,7 @@ pub async fn standings(
                             Part { jury: s.jury, members: s.members, weight: u16::try_from(j.weight).unwrap_or(0), votes: s.votes }
                         })
                         .collect();
-                    overall(t.id, &parts)
+                    late(t, overall(t.id, &parts))
                 })
                 .collect();
             (c.id, order(rows))
@@ -1094,7 +1116,7 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
     let cats = categories(pool, jam_id).await?;
     let teams = teams(pool, jam_id).await?;
     let entrants: Vec<&Team> = teams.iter().filter(|t| t.entry.is_some()).collect();
-    let standings = standings(pool, jam_id, &cats, &teams).await?;
+    let standings = standings(pool, &jam, &cats, &teams).await?;
     let label = format!("Game jam : {}", jam.title);
 
     let mut tx = pool.begin().await?;
@@ -1111,8 +1133,9 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
     // Everybody who handed in a game: participation XP and the Jammeur badge.
     for team in &entrants {
         for member in &team.member_ids {
-            if jam.participation_xp > 0 {
-                let mut grant = xp::XpGrant::new(*member, jam.participation_xp, XpSource::Project);
+            let earned = if jam.late_team(team) { jam.late_xp.unwrap_or(jam.participation_xp) } else { jam.participation_xp };
+            if earned > 0 {
+                let mut grant = xp::XpGrant::new(*member, earned, XpSource::Project);
                 grant.description = Some(&label);
                 grant.apply_multipliers = false;
                 xp::grant_in_tx(&mut tx, channels, &grant).await?;
@@ -1178,10 +1201,12 @@ pub async fn publish(pool: &PgPool, channels: DiscordChannels, jam_id: Uuid, by:
 pub fn score_line<T>(s: &Standing<T>) -> String {
     let fr = |x: f64| format!("{x:.2}").replace('.', ",");
     let total = s.score.map_or_else(|| "pas de note".to_string(), |x| format!("{} / 5", fr(x)));
+    let late = if s.penalty > 0 { format!(", rendu en retard −{} %", s.penalty) } else { String::new() };
     match (s.jury, s.members) {
-        (Some(j), Some(m)) => format!("{total} (jury {}, votes {})", fr(j), fr(m)),
-        (Some(_), None) => format!("{total} (jury seul)"),
-        (None, Some(_)) => format!("{total} (votes seuls)"),
+        (Some(j), Some(m)) => format!("{total} (jury {}, votes {}{late})", fr(j), fr(m)),
+        (Some(_), None) => format!("{total} (jury seul{late})"),
+        (None, Some(_)) => format!("{total} (votes seuls{late})"),
+        (None, None) if s.penalty > 0 => format!("{total} (rendu en retard)"),
         (None, None) => total,
     }
 }
@@ -1265,8 +1290,9 @@ mod tests {
 
     #[test]
     fn both_results_are_told() {
-        let s = Standing { entry: (), jury: Some(4.5), members: Some(3.9), score: Some(4.2), votes: 4 };
+        let s = Standing { entry: (), jury: Some(4.5), members: Some(3.9), score: Some(4.2), votes: 4, penalty: 0 };
         assert_eq!(score_line(&s), "4,20 / 5 (jury 4,50, votes 3,90)");
+        assert_eq!(score_line(&s.penalised(10)), "3,78 / 5 (jury 4,50, votes 3,90, rendu en retard −10 %)");
     }
 
     #[test]

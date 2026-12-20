@@ -1,5 +1,10 @@
 # Changelog
 
+## Jeux rendus en retard
+
+- Une jam peut accepter des jeux après l'heure limite : un jeu rendu ou remplacé après cette heure perd une part de sa note finale dans chaque catégorie (10 % pour la Winter Jam 2026), et rapporte moins d'XP de participation (80 au lieu de 160).
+- Les résultats indiquent « rendu en retard » à côté de la note.
+
 ## Décembre 2026 — un jury spécial et un vote expliqué
 
 - **Deux résultats par catégorie** : celui du jury spécial et celui des votes.
